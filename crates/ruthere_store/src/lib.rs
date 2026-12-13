@@ -23,6 +23,7 @@ mod cursor;
 mod projection;
 mod retained;
 mod scope;
+mod stats;
 mod visibility;
 
 pub use change::{StoreChange, StoreChangeKind, StoreExpired, StoreHidden, StoreRetracted};
@@ -39,6 +40,7 @@ use ruthere_core::{
     PresenceFacetKind, PresenceKey, PresenceSnapshot, PresenceUpdate, Timestamp, Visibility,
 };
 pub use scope::WatchScope;
+pub use stats::StoreStats;
 pub use visibility::{
     LabelVisibilityPolicy, VisibilityContext, VisibilityPolicy, by_visibility_label,
 };
@@ -331,6 +333,16 @@ where
     state: SnapshotState<V, E>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct StoreCounters {
+    recorded_publishes: u64,
+    refreshed_publishes: u64,
+    ignored_stale_publishes: u64,
+    retracted_entries: u64,
+    expired_entries: u64,
+    compacted_changes: u64,
+}
+
 /// An in-memory store for presence updates and snapshots.
 ///
 /// Entries are indexed internally by key, context, subject, address, and expiry
@@ -357,6 +369,7 @@ where
     by_subject: HashMap<S, BTreeSet<u64>>,
     by_address: HashMap<PresenceAddress<S, C, R>, BTreeSet<u64>>,
     by_expiry: BTreeSet<(Timestamp, u64)>,
+    counters: StoreCounters,
 }
 
 impl<S, C, R, I, V, E> Default for InMemoryStore<S, C, R, I, V, E>
@@ -380,6 +393,7 @@ where
             by_subject: HashMap::new(),
             by_address: HashMap::new(),
             by_expiry: BTreeSet::new(),
+            counters: StoreCounters::default(),
         }
     }
 }
@@ -434,6 +448,27 @@ where
         self.by_expiry.first().map(|(deadline, _)| *deadline)
     }
 
+    /// Returns point-in-time diagnostic gauges and cumulative lifecycle
+    /// counters for this store.
+    #[must_use]
+    pub fn stats(&self) -> StoreStats {
+        StoreStats {
+            active_entries: self.entries.len(),
+            active_contexts: self.by_context.len(),
+            active_subjects: self.by_subject.len(),
+            expiring_entries: self.by_expiry.len(),
+            retained_changes: self.changes.len(),
+            retained_floor_sequence: self.retained_floor_sequence,
+            last_sequence: self.next_sequence,
+            recorded_publishes: self.counters.recorded_publishes,
+            refreshed_publishes: self.counters.refreshed_publishes,
+            ignored_stale_publishes: self.counters.ignored_stale_publishes,
+            retracted_entries: self.counters.retracted_entries,
+            expired_entries: self.counters.expired_entries,
+            compacted_changes: self.counters.compacted_changes,
+        }
+    }
+
     /// Compacts retained changes with `sequence <= through` and returns how
     /// many retained changes were removed.
     pub fn compact_changes_through(&mut self, through: u64) -> usize {
@@ -447,6 +482,10 @@ where
             .partition_point(|entry| entry.change.sequence <= compacted_through);
         self.changes.drain(0..removed);
         self.retained_floor_sequence = compacted_through;
+        self.counters.compacted_changes = self
+            .counters
+            .compacted_changes
+            .saturating_add(removed as u64);
 
         removed
     }
@@ -643,6 +682,8 @@ where
             };
 
             if is_stale {
+                self.counters.ignored_stale_publishes =
+                    self.counters.ignored_stale_publishes.saturating_add(1);
                 return PublishOutcome::IgnoredStale;
             }
 
@@ -684,6 +725,8 @@ where
                 self.update_expiry_index(entry_id, old_expiry, new_expiry);
                 self.next_sequence = sequence;
                 self.changes.push_back(retained_change);
+                self.counters.recorded_publishes =
+                    self.counters.recorded_publishes.saturating_add(1);
                 PublishOutcome::Recorded(sequence)
             } else {
                 self.entries
@@ -692,6 +735,8 @@ where
                     .state
                     .apply_refresh(update.observed_at, update.expiry, update.changes);
                 self.update_expiry_index(entry_id, old_expiry, new_expiry);
+                self.counters.refreshed_publishes =
+                    self.counters.refreshed_publishes.saturating_add(1);
                 PublishOutcome::Refreshed
             }
         } else {
@@ -714,6 +759,7 @@ where
             self.insert_entry(key, state);
             self.next_sequence = sequence;
             self.changes.push_back(retained_change);
+            self.counters.recorded_publishes = self.counters.recorded_publishes.saturating_add(1);
             PublishOutcome::Recorded(sequence)
         }
     }
@@ -739,6 +785,7 @@ where
             },
             visibility_transition: None,
         });
+        self.counters.retracted_entries = self.counters.retracted_entries.saturating_add(1);
         Some(sequence)
     }
 
@@ -1089,6 +1136,11 @@ where
             });
             removed_count += 1;
         }
+
+        self.counters.expired_entries = self
+            .counters
+            .expired_entries
+            .saturating_add(removed_count as u64);
 
         removed_count
     }
@@ -2642,6 +2694,7 @@ mod tests {
         assert!(store.is_empty());
         assert_eq!(store.next_expiry(), None);
         assert_eq!(store.last_sequence(), 0);
+        assert_eq!(store.stats(), crate::StoreStats::default());
         assert!(
             store
                 .changes_since(0)
@@ -2667,11 +2720,12 @@ mod tests {
         let before = store
             .snapshot(&key_existing)
             .expect("existing entry should be stored");
+        let stats_before = store.stats();
         let mut cursor = WatcherCursor::from_sequence(1);
 
         // 3. Panic during update after semantic change detection short-circuits
         //    (activity change plus expiry change to Never) leaves stored state,
-        //    expiry index, sequence, and watcher status consistent.
+        //    expiry index, sequence, stats, and watcher status consistent.
         let update_panic = catch_unwind(AssertUnwindSafe(|| {
             store.publish(
                 PresenceUpdate::new(
@@ -2688,6 +2742,7 @@ mod tests {
         assert!(update_panic.is_err());
         assert_eq!(store.last_sequence(), 1);
         assert_eq!(store.next_expiry(), Some(Timestamp::new(50)));
+        assert_eq!(store.stats(), stats_before);
         assert!(matches!(cursor.status(&store), RetainedStatus::UpToDate));
         assert!(
             cursor
@@ -3976,5 +4031,95 @@ mod tests {
                 .collect();
             assert_eq!(contexts, alloc::vec!["ctx-z", "ctx-a", "ctx-m"]);
         }
+    }
+
+    #[test]
+    fn stats_track_live_gauges_and_lifecycle_counters() {
+        use super::StoreStats;
+
+        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        assert_eq!(store.stats(), StoreStats::default());
+
+        let addr_a = PresenceAddress::new(1_u64, 10_u64, Some(1_u64));
+        let addr_b = PresenceAddress::new(2_u64, 20_u64, Some(2_u64));
+
+        // 1. Two recorded publishes (one expiring, one never-expiring).
+        store.publish(
+            PresenceUpdate::new(
+                addr_a.clone(),
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::At(Timestamp::new(50)),
+            )
+            .set_activity(Activity::Acting),
+        );
+        store.publish(
+            PresenceUpdate::new(
+                addr_b.clone(),
+                101_u64,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Observing),
+        );
+
+        // 2. One liveness-only refresh on addr_a.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    addr_a.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(20),
+                    Expiry::At(Timestamp::new(60)),
+                )
+                .set_last_seen(Timestamp::new(20)),
+            ),
+            PublishOutcome::Refreshed
+        );
+
+        // 3. One stale update on addr_a.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    addr_a.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(15),
+                    Expiry::At(Timestamp::new(40)),
+                )
+                .set_activity(Activity::Idle),
+            ),
+            PublishOutcome::IgnoredStale
+        );
+
+        // 4. Retract addr_b (#3), expire addr_a at t=60 (#4), compact through #2.
+        assert_eq!(
+            store.retract(&PresenceEntryKey::new(addr_b, 101_u64)),
+            Some(3)
+        );
+        assert_eq!(store.expire(Timestamp::new(60)), 1);
+        assert_eq!(store.compact_changes_through(2), 2);
+
+        assert_eq!(
+            store.stats(),
+            StoreStats {
+                active_entries: 0,
+                active_contexts: 0,
+                active_subjects: 0,
+                expiring_entries: 0,
+                retained_changes: 2,
+                retained_floor_sequence: 2,
+                last_sequence: 4,
+                recorded_publishes: 2,
+                refreshed_publishes: 1,
+                ignored_stale_publishes: 1,
+                retracted_entries: 1,
+                expired_entries: 1,
+                compacted_changes: 2,
+            }
+        );
     }
 }
