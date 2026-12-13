@@ -65,19 +65,23 @@ where
     /// cursor.
     fn pending_status_visible<P>(&self, cursor: WatcherCursor, visibility: &P) -> RetainedStatus
     where
-        P: VisibilityPolicy<V>;
+        P: VisibilityPolicy<S, C, R, I, V>;
 
-    /// Drains retained changes beyond the cursor and advances it, or returns a
-    /// retained-gap error.
+    /// Drains retained changes beyond the cursor and advances it to the
+    /// server's current sequence tail, or returns a retained-gap error.
     fn poll(&self, cursor: &mut WatcherCursor) -> RetainedChanges<S, C, R, I, V, E>;
 
-    /// Drains retained visible changes beyond the cursor and advances it, or
-    /// returns a retained-gap error.
+    /// Drains retained visible changes beyond the cursor and advances it to
+    /// the server's current sequence tail, or returns a retained-gap error.
+    ///
+    /// A cursor tracks one logical visibility view; widening visibility
+    /// permissions requires rebuilding baseline state before continuing
+    /// incremental polling.
     fn poll_visible<P>(
         &self,
         cursor: &mut WatcherCursor,
         visibility: &P,
     ) -> RetainedChanges<S, C, R, I, V, E>
     where
-        P: VisibilityPolicy<V>;
+        P: VisibilityPolicy<S, C, R, I, V>;
 }

@@ -20,8 +20,9 @@ use alloc::vec::Vec;
 use ruthere_core::{ExtensionFacet, Never, PresenceKey, PresenceUpdate, Timestamp};
 use ruthere_store::InMemoryStore;
 pub use ruthere_store::{
-    PresenceEntryKey, PublishOutcome, RetainedChanges, RetainedGap, RetainedResult, RetainedStatus,
-    StoreChange, StoreChangeKind, StoreExpired, StoreRetracted, VisibilityPolicy, WatcherCursor,
+    LabelVisibilityPolicy, PresenceEntryKey, PublishOutcome, RetainedChanges, RetainedGap,
+    RetainedResult, RetainedStatus, StoreChange, StoreChangeKind, StoreExpired, StoreHidden,
+    StoreRetracted, VisibilityContext, VisibilityPolicy, WatcherCursor, by_visibility_label,
 };
 mod traits;
 pub use traits::{PresenceIngress, PresenceWatch};
@@ -165,7 +166,7 @@ where
     #[must_use]
     pub fn pending_status_visible<P>(&self, cursor: WatcherCursor, visibility: &P) -> RetainedStatus
     where
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         cursor.status_visible(&self.store, visibility)
     }
@@ -176,15 +177,19 @@ where
         cursor.poll(&self.store)
     }
 
-    /// Drains retained visible changes beyond the cursor and advances it, or
-    /// returns a retained-gap error.
+    /// Drains retained visible changes beyond the cursor and advances it to
+    /// the server's current sequence tail, or returns a retained-gap error.
+    ///
+    /// A cursor tracks one logical visibility view; widening visibility
+    /// permissions requires rebuilding baseline state before continuing
+    /// incremental polling.
     pub fn poll_visible<P>(
         &self,
         cursor: &mut WatcherCursor,
         visibility: &P,
     ) -> RetainedChanges<S, C, R, I, V, E>
     where
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         cursor.poll_visible(&self.store, visibility)
     }
@@ -239,7 +244,7 @@ where
 
     fn pending_status_visible<P>(&self, cursor: WatcherCursor, visibility: &P) -> RetainedStatus
     where
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         Self::pending_status_visible(self, cursor, visibility)
     }
@@ -254,7 +259,7 @@ where
         visibility: &P,
     ) -> RetainedChanges<S, C, R, I, V, E>
     where
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         Self::poll_visible(self, cursor, visibility)
     }
@@ -297,7 +302,7 @@ mod tests {
     ) -> super::RetainedChanges<u64, u64, u64, u64, &'static str>
     where
         S: PresenceWatch<u64, u64, u64, u64, &'static str>,
-        P: super::VisibilityPolicy<&'static str>,
+        P: super::VisibilityPolicy<u64, u64, u64, u64, &'static str>,
     {
         server.poll_visible(cursor, visibility)
     }
@@ -332,14 +337,15 @@ mod tests {
     #[test]
     fn server_polls_visible_changes_through_watchers() {
         let mut server = PresenceServer::<u64, u64, u64, u64, &'static str>::new();
-        let member_view = |visibility: &Visibility<&'static str>| {
+        let member_view = super::by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(
                 visibility,
                 Visibility::Public | Visibility::Restricted("members")
             )
-        };
-        let public_only =
-            |visibility: &Visibility<&'static str>| matches!(visibility, Visibility::Public);
+        });
+        let public_only = super::by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(visibility, Visibility::Public)
+        });
 
         receive_through_ingress(
             &mut server,

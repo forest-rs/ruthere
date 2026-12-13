@@ -9,7 +9,7 @@ use ruthere_core::{
     Activity, Availability, ExtensionFacet, PresenceAddress, PresenceFacet, PresenceSnapshot,
     PresenceUpdate, Timestamp, Visibility,
 };
-use ruthere_store::{InMemoryStore, SubjectPresenceSummary};
+use ruthere_store::{InMemoryStore, SubjectPresenceSummary, by_visibility_label};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct SubjectId(&'static str);
@@ -157,14 +157,15 @@ fn main() {
         .sequence()
         .expect("package publish should be recorded");
 
-    let travel_party_view = |visibility: &Visibility<&'static str>| {
+    let travel_party_view = by_visibility_label(|visibility: &Visibility<&'static str>| {
         matches!(
             visibility,
             Visibility::Public | Visibility::Restricted("travel-party")
         )
-    };
-    let public_only =
-        |visibility: &Visibility<&'static str>| matches!(visibility, Visibility::Public);
+    });
+    let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+        matches!(visibility, Visibility::Public)
+    });
 
     println!("associated_resource_flow");
     println!("published sequences: {laptop_sequence}, {keys_sequence}, {package_sequence}");

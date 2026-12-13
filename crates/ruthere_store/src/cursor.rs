@@ -9,6 +9,12 @@ use crate::{InMemoryStore, RetainedChanges, RetainedStatus, VisibilityPolicy};
 ///
 /// The cursor owns only a store sequence position. It does not own watcher
 /// identity, filtering policy, push delivery, or async behavior.
+///
+/// A cursor tracks progress for one logical observer view (a fixed visibility
+/// policy). Because successful filtered polls advance the cursor past excluded
+/// changes, granting broader visibility permissions requires rebuilding
+/// baseline state from current materialized snapshots before continuing
+/// incremental polling.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WatcherCursor {
     sequence: u64,
@@ -66,14 +72,14 @@ impl WatcherCursor {
         I: PresenceKey,
         V: Clone + PartialEq,
         E: ExtensionFacet,
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         store.visible_change_status_since(self.sequence, visibility)
     }
 
-    /// Drains retained changes beyond the cursor and advances to the newest
-    /// returned sequence, or returns a retained-gap error without advancing the
-    /// cursor.
+    /// Drains retained changes beyond the cursor and advances it to the
+    /// store's current sequence tail, or returns a retained-gap error without
+    /// advancing the cursor.
     pub fn poll<S, C, R, I, V, E>(
         &mut self,
         store: &InMemoryStore<S, C, R, I, V, E>,
@@ -87,15 +93,20 @@ impl WatcherCursor {
         E: ExtensionFacet,
     {
         let changes = store.changes_since(self.sequence)?;
-        if let Some(last) = changes.last() {
-            self.sequence = last.sequence;
-        }
+        self.sequence = self.sequence.max(store.last_sequence());
         Ok(changes)
     }
 
-    /// Drains retained visible changes beyond the cursor and advances to the
-    /// newest visible sequence, or returns a retained-gap error without
-    /// advancing the cursor.
+    /// Drains retained visible changes beyond the cursor and advances it to
+    /// the store's current sequence tail, or returns a retained-gap error
+    /// without advancing the cursor.
+    ///
+    /// Advancing to `store.last_sequence()` rather than only the last visible
+    /// change prevents compaction of non-visible traffic from forcing a
+    /// spurious resync gap on an actively polling watcher. Because excluded
+    /// changes are skipped, do not reuse the same cursor across a broader
+    /// visibility policy without first rebuilding baseline state from
+    /// materialized reads.
     pub fn poll_visible<S, C, R, I, V, E, P>(
         &mut self,
         store: &InMemoryStore<S, C, R, I, V, E>,
@@ -108,12 +119,10 @@ impl WatcherCursor {
         I: PresenceKey,
         V: Clone + PartialEq,
         E: ExtensionFacet,
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         let changes = store.changes_since_visible(self.sequence, visibility)?;
-        if let Some(last) = changes.last() {
-            self.sequence = last.sequence;
-        }
+        self.sequence = self.sequence.max(store.last_sequence());
         Ok(changes)
     }
 }

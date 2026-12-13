@@ -21,7 +21,7 @@ mod projection;
 mod retained;
 mod visibility;
 
-pub use change::{StoreChange, StoreChangeKind, StoreExpired, StoreRetracted};
+pub use change::{StoreChange, StoreChangeKind, StoreExpired, StoreHidden, StoreRetracted};
 pub use cursor::WatcherCursor;
 pub use projection::{
     DefaultSubjectProjectionPolicy, SubjectPresenceSummary, SubjectProjectionPolicy,
@@ -32,7 +32,9 @@ use ruthere_core::{
     BuiltinFacet, Expiry, ExtensionFacet, FacetChange, Never, PresenceAddress, PresenceFacet,
     PresenceFacetKind, PresenceKey, PresenceSnapshot, PresenceUpdate, Timestamp, Visibility,
 };
-pub use visibility::VisibilityPolicy;
+pub use visibility::{
+    LabelVisibilityPolicy, VisibilityContext, VisibilityPolicy, by_visibility_label,
+};
 
 /// Outcome of publishing one [`PresenceUpdate`] into an [`InMemoryStore`].
 ///
@@ -284,6 +286,24 @@ where
     }
 }
 
+#[derive(Clone, Debug)]
+struct VisibilityTransition<S, C, R, I, V, E>
+where
+    E: ExtensionFacet,
+{
+    previous_visibility: Visibility<V>,
+    materialized_snapshot: PresenceSnapshot<S, C, R, I, V, E>,
+}
+
+#[derive(Clone, Debug)]
+struct RetainedChange<S, C, R, I, V, E>
+where
+    E: ExtensionFacet,
+{
+    change: StoreChange<S, C, R, I, V, E>,
+    visibility_transition: Option<VisibilityTransition<S, C, R, I, V, E>>,
+}
+
 /// An in-memory store for presence updates and snapshots.
 #[derive(Clone, Debug)]
 pub struct InMemoryStore<S, C, R, I, V, E = Never>
@@ -297,7 +317,7 @@ where
 {
     next_sequence: u64,
     retained_floor_sequence: u64,
-    changes: Vec<StoreChange<S, C, R, I, V, E>>,
+    changes: Vec<RetainedChange<S, C, R, I, V, E>>,
     entries: HashMap<PresenceEntryKey<S, C, R, I>, SnapshotState<V, E>>,
 }
 
@@ -371,7 +391,7 @@ where
         let removed = self
             .changes
             .iter()
-            .take_while(|change| change.sequence <= compacted_through)
+            .take_while(|entry| entry.change.sequence <= compacted_through)
             .count();
         self.changes.drain(0..removed);
         self.retained_floor_sequence = compacted_through;
@@ -389,13 +409,13 @@ where
     #[must_use]
     pub fn visible_change_status_since<P>(&self, sequence: u64, visibility: &P) -> RetainedStatus
     where
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         self.retained_status_for(
             sequence,
-            self.changes
-                .iter()
-                .any(|change| change.sequence > sequence && change_is_visible(change, visibility)),
+            self.changes.iter().any(|entry| {
+                entry.change.sequence > sequence && change_is_visible(entry, visibility)
+            }),
         )
     }
 
@@ -409,14 +429,25 @@ where
         Ok(self
             .changes
             .iter()
-            .filter(|change| change.sequence > since)
-            .cloned()
+            .filter(|entry| entry.change.sequence > since)
+            .map(|entry| entry.change.clone())
             .collect())
     }
 
-    /// Returns all retained store changes with `sequence > since` that satisfy
-    /// the supplied visibility policy, or a retained-gap error when the
-    /// requested range has been compacted away.
+    /// Returns all retained store changes with `sequence > since` that are
+    /// observable under the supplied visibility policy, or a retained-gap error
+    /// when the requested range has been compacted away.
+    ///
+    /// Visibility transitions on existing entries are translated for each
+    /// observer:
+    ///
+    /// - Visible to non-visible emits a redacted [`StoreChangeKind::Hidden`]
+    ///   change so incremental watchers drop the entry without learning its new
+    ///   visibility label or facets.
+    /// - Non-visible to visible emits [`StoreChangeKind::Revealed`] carrying
+    ///   the full materialized [`PresenceSnapshot`] at that sequence so
+    ///   watchers can reconstruct the entry even if the widening update carried
+    ///   no facet changes.
     ///
     /// Change order matches store sequence order.
     pub fn changes_since_visible<P>(
@@ -425,15 +456,15 @@ where
         visibility: &P,
     ) -> RetainedChanges<S, C, R, I, V, E>
     where
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         self.ensure_retained_since(since)?;
 
         Ok(self
             .changes
             .iter()
-            .filter(|change| change.sequence > since && change_is_visible(change, visibility))
-            .cloned()
+            .filter(|entry| entry.change.sequence > since)
+            .filter_map(|entry| visible_change_for(entry, visibility))
             .collect())
     }
 
@@ -478,14 +509,14 @@ where
                 if semantic_changed {
                     update.address = entry.key().address.clone();
                     update.origin = entry.key().origin.clone();
-                    if entry.get().visibility == update.visibility {
+                    let previous_visibility = if entry.get().visibility != update.visibility {
+                        Some(entry.get().visibility.clone())
+                    } else {
                         update.visibility = entry.get().visibility.clone();
-                    }
-                    let sequence = self.next_sequence.saturating_add(1);
-                    let recorded_change = StoreChange {
-                        sequence,
-                        kind: StoreChangeKind::Published(update.clone()),
+                        None
                     };
+                    let sequence = self.next_sequence.saturating_add(1);
+                    let recorded_update = update.clone();
                     let mut next_state = entry.get().clone();
                     next_state.apply_update(
                         update.visibility,
@@ -493,10 +524,24 @@ where
                         update.expiry,
                         update.changes,
                     );
+                    let visibility_transition = previous_visibility.map(|prev| {
+                        let materialized_snapshot = materialize_snapshot(entry.key(), &next_state);
+                        VisibilityTransition {
+                            previous_visibility: prev,
+                            materialized_snapshot,
+                        }
+                    });
+                    let retained_change = RetainedChange {
+                        change: StoreChange {
+                            sequence,
+                            kind: StoreChangeKind::Published(recorded_update),
+                        },
+                        visibility_transition,
+                    };
 
                     *entry.get_mut() = next_state;
                     self.next_sequence = sequence;
-                    self.changes.push(recorded_change);
+                    self.changes.push(retained_change);
                     PublishOutcome::Recorded(sequence)
                 } else {
                     entry.get_mut().apply_refresh(
@@ -509,9 +554,12 @@ where
             }
             Entry::Vacant(entry) => {
                 let sequence = self.next_sequence.saturating_add(1);
-                let recorded_change = StoreChange {
-                    sequence,
-                    kind: StoreChangeKind::Published(update.clone()),
+                let retained_change = RetainedChange {
+                    change: StoreChange {
+                        sequence,
+                        kind: StoreChangeKind::Published(update.clone()),
+                    },
+                    visibility_transition: None,
                 };
                 let mut state =
                     SnapshotState::new(update.visibility, update.observed_at, update.expiry);
@@ -519,7 +567,7 @@ where
 
                 entry.insert(state);
                 self.next_sequence = sequence;
-                self.changes.push(recorded_change);
+                self.changes.push(retained_change);
                 PublishOutcome::Recorded(sequence)
             }
         }
@@ -535,12 +583,15 @@ where
         let (stored_key, removed) = self.entries.remove_entry(key)?;
         self.next_sequence = self.next_sequence.saturating_add(1);
         let sequence = self.next_sequence;
-        self.changes.push(StoreChange {
-            sequence,
-            kind: StoreChangeKind::Retracted(StoreRetracted {
-                key: stored_key,
-                visibility: removed.visibility,
-            }),
+        self.changes.push(RetainedChange {
+            change: StoreChange {
+                sequence,
+                kind: StoreChangeKind::Retracted(StoreRetracted {
+                    key: stored_key,
+                    visibility: removed.visibility,
+                }),
+            },
+            visibility_transition: None,
         });
         Some(sequence)
     }
@@ -565,12 +616,17 @@ where
         visibility: &P,
     ) -> Option<PresenceSnapshot<S, C, R, I, V, E>>
     where
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         self.entries
             .get_key_value(key)
             .and_then(|(stored_key, state)| {
-                if visibility.allows(&state.visibility) {
+                let context = VisibilityContext::new(
+                    &stored_key.address,
+                    &stored_key.origin,
+                    &state.visibility,
+                );
+                if visibility.allows(&context) {
                     Some(self.materialize_snapshot(stored_key, state))
                 } else {
                     None
@@ -609,12 +665,13 @@ where
         visibility: &P,
     ) -> Vec<PresenceSnapshot<S, C, R, I, V, E>>
     where
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         self.entries
             .iter()
             .filter_map(|(key, state)| {
-                if &key.address == address && visibility.allows(&state.visibility) {
+                let context = VisibilityContext::new(&key.address, &key.origin, &state.visibility);
+                if &key.address == address && visibility.allows(&context) {
                     Some(self.materialize_snapshot(key, state))
                 } else {
                     None
@@ -651,12 +708,14 @@ where
         visibility: &P,
     ) -> Vec<PresenceSnapshot<S, C, R, I, V, E>>
     where
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         self.entries
             .iter()
             .filter_map(|(key, state)| {
-                if &key.address.context == context && visibility.allows(&state.visibility) {
+                let vis_context =
+                    VisibilityContext::new(&key.address, &key.origin, &state.visibility);
+                if &key.address.context == context && visibility.allows(&vis_context) {
                     Some(self.materialize_snapshot(key, state))
                 } else {
                     None
@@ -714,7 +773,7 @@ where
         visibility: &P,
     ) -> Option<SubjectPresenceSummary<S, C, R, I, V, E>>
     where
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         self.subject_summary_in_context_visible_with_policy(
             subject,
@@ -735,7 +794,7 @@ where
         policy: &PP,
     ) -> Option<SubjectPresenceSummary<S, C, R, I, V, E>>
     where
-        VP: VisibilityPolicy<V>,
+        VP: VisibilityPolicy<S, C, R, I, V>,
         PP: SubjectProjectionPolicy,
     {
         let snapshots = self
@@ -786,7 +845,7 @@ where
         visibility: &P,
     ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
     where
-        P: VisibilityPolicy<V>,
+        P: VisibilityPolicy<S, C, R, I, V>,
     {
         self.subject_summaries_in_context_visible_with_policy(
             context,
@@ -805,7 +864,7 @@ where
         policy: &PP,
     ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
     where
-        VP: VisibilityPolicy<V>,
+        VP: VisibilityPolicy<S, C, R, I, V>,
         PP: SubjectProjectionPolicy,
     {
         group_snapshots_by_subject(self.snapshots_in_context_visible(context, visibility))
@@ -834,12 +893,15 @@ where
                 .remove(key)
                 .expect("expired entry should still exist during removal");
             self.next_sequence = self.next_sequence.saturating_add(1);
-            self.changes.push(StoreChange {
-                sequence: self.next_sequence,
-                kind: StoreChangeKind::Expired(StoreExpired {
-                    key: key.clone(),
-                    visibility: removed.visibility,
-                }),
+            self.changes.push(RetainedChange {
+                change: StoreChange {
+                    sequence: self.next_sequence,
+                    kind: StoreChangeKind::Expired(StoreExpired {
+                        key: key.clone(),
+                        visibility: removed.visibility,
+                    }),
+                },
+                visibility_transition: None,
             });
         }
 
@@ -851,18 +913,7 @@ where
         key: &PresenceEntryKey<S, C, R, I>,
         state: &SnapshotState<V, E>,
     ) -> PresenceSnapshot<S, C, R, I, V, E> {
-        PresenceSnapshot {
-            address: key.address.clone(),
-            origin: key.origin.clone(),
-            visibility: state.visibility.clone(),
-            observed_at: state.observed_at,
-            expiry: state.expiry,
-            facets: state
-                .facets
-                .iter()
-                .map(|(_, facet)| facet.clone())
-                .collect(),
-        }
+        materialize_snapshot(key, state)
     }
 
     fn ensure_retained_since(&self, since: u64) -> RetainedResult<()> {
@@ -902,18 +953,157 @@ where
     }
 }
 
+fn materialize_snapshot<S, C, R, I, V, E>(
+    key: &PresenceEntryKey<S, C, R, I>,
+    state: &SnapshotState<V, E>,
+) -> PresenceSnapshot<S, C, R, I, V, E>
+where
+    S: Clone,
+    C: Clone,
+    R: Clone,
+    I: Clone,
+    V: Clone,
+    E: ExtensionFacet,
+{
+    PresenceSnapshot {
+        address: key.address.clone(),
+        origin: key.origin.clone(),
+        visibility: state.visibility.clone(),
+        observed_at: state.observed_at,
+        expiry: state.expiry,
+        facets: state
+            .facets
+            .iter()
+            .map(|(_, facet)| facet.clone())
+            .collect(),
+    }
+}
+
 fn change_is_visible<S, C, R, I, V, E, P>(
-    change: &StoreChange<S, C, R, I, V, E>,
+    entry: &RetainedChange<S, C, R, I, V, E>,
     visibility: &P,
 ) -> bool
 where
     E: ExtensionFacet,
-    P: VisibilityPolicy<V>,
+    P: VisibilityPolicy<S, C, R, I, V>,
 {
-    match &change.kind {
-        StoreChangeKind::Published(update) => visibility.allows(&update.visibility),
-        StoreChangeKind::Expired(expired) => visibility.allows(&expired.visibility),
-        StoreChangeKind::Retracted(retracted) => visibility.allows(&retracted.visibility),
+    match &entry.change.kind {
+        StoreChangeKind::Published(update) => {
+            let next_ctx =
+                VisibilityContext::new(&update.address, &update.origin, &update.visibility);
+            if visibility.allows(&next_ctx) {
+                return true;
+            }
+            entry
+                .visibility_transition
+                .as_ref()
+                .is_some_and(|transition| {
+                    let prev_ctx = VisibilityContext::new(
+                        &update.address,
+                        &update.origin,
+                        &transition.previous_visibility,
+                    );
+                    visibility.allows(&prev_ctx)
+                })
+        }
+        StoreChangeKind::Expired(expired) => visibility.allows(&VisibilityContext::new(
+            &expired.key.address,
+            &expired.key.origin,
+            &expired.visibility,
+        )),
+        StoreChangeKind::Retracted(retracted) => visibility.allows(&VisibilityContext::new(
+            &retracted.key.address,
+            &retracted.key.origin,
+            &retracted.visibility,
+        )),
+        StoreChangeKind::Hidden(hidden) => visibility.allows(&VisibilityContext::new(
+            &hidden.key.address,
+            &hidden.key.origin,
+            &hidden.previous_visibility,
+        )),
+        StoreChangeKind::Revealed(snapshot) => visibility.allows(&VisibilityContext::new(
+            &snapshot.address,
+            &snapshot.origin,
+            &snapshot.visibility,
+        )),
+    }
+}
+
+fn visible_change_for<S, C, R, I, V, E, P>(
+    entry: &RetainedChange<S, C, R, I, V, E>,
+    visibility: &P,
+) -> Option<StoreChange<S, C, R, I, V, E>>
+where
+    S: Clone,
+    C: Clone,
+    R: Clone,
+    I: Clone,
+    V: Clone,
+    E: ExtensionFacet,
+    P: VisibilityPolicy<S, C, R, I, V>,
+{
+    match &entry.change.kind {
+        StoreChangeKind::Published(update) => {
+            let next_ctx =
+                VisibilityContext::new(&update.address, &update.origin, &update.visibility);
+            let next_visible = visibility.allows(&next_ctx);
+            if let Some(transition) = &entry.visibility_transition {
+                let prev_ctx = VisibilityContext::new(
+                    &update.address,
+                    &update.origin,
+                    &transition.previous_visibility,
+                );
+                let prev_visible = visibility.allows(&prev_ctx);
+                match (prev_visible, next_visible) {
+                    (true, true) => Some(entry.change.clone()),
+                    (false, true) => Some(StoreChange {
+                        sequence: entry.change.sequence,
+                        kind: StoreChangeKind::Revealed(transition.materialized_snapshot.clone()),
+                    }),
+                    (true, false) => Some(StoreChange {
+                        sequence: entry.change.sequence,
+                        kind: StoreChangeKind::Hidden(StoreHidden {
+                            key: PresenceEntryKey::new(
+                                update.address.clone(),
+                                update.origin.clone(),
+                            ),
+                            previous_visibility: transition.previous_visibility.clone(),
+                        }),
+                    }),
+                    (false, false) => None,
+                }
+            } else {
+                next_visible.then(|| entry.change.clone())
+            }
+        }
+        StoreChangeKind::Expired(expired) => visibility
+            .allows(&VisibilityContext::new(
+                &expired.key.address,
+                &expired.key.origin,
+                &expired.visibility,
+            ))
+            .then(|| entry.change.clone()),
+        StoreChangeKind::Retracted(retracted) => visibility
+            .allows(&VisibilityContext::new(
+                &retracted.key.address,
+                &retracted.key.origin,
+                &retracted.visibility,
+            ))
+            .then(|| entry.change.clone()),
+        StoreChangeKind::Hidden(hidden) => visibility
+            .allows(&VisibilityContext::new(
+                &hidden.key.address,
+                &hidden.key.origin,
+                &hidden.previous_visibility,
+            ))
+            .then(|| entry.change.clone()),
+        StoreChangeKind::Revealed(snapshot) => visibility
+            .allows(&VisibilityContext::new(
+                &snapshot.address,
+                &snapshot.origin,
+                &snapshot.visibility,
+            ))
+            .then(|| entry.change.clone()),
     }
 }
 
@@ -923,7 +1113,8 @@ mod tests {
 
     use super::{
         InMemoryStore, PresenceEntryKey, PublishOutcome, RetainedStatus, StoreChangeKind,
-        StoreExpired, StoreRetracted, WatcherCursor,
+        StoreExpired, StoreHidden, StoreRetracted, VisibilityContext, WatcherCursor,
+        by_visibility_label,
     };
     use ruthere_core::{
         Activity, Availability, Expiry, ExtensionFacet, PresenceAddress, PresenceFacet,
@@ -1289,8 +1480,9 @@ mod tests {
             PresenceEntryKey::new(PresenceAddress::new(1_u64, 9_u64, Some(10_u64)), 100_u64);
         let visible =
             PresenceEntryKey::new(PresenceAddress::new(2_u64, 9_u64, Some(11_u64)), 101_u64);
-        let public_only =
-            |visibility: &Visibility<&'static str>| matches!(visibility, Visibility::Public);
+        let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(visibility, Visibility::Public)
+        });
 
         store.publish(
             PresenceUpdate::new(
@@ -1326,14 +1518,15 @@ mod tests {
     #[test]
     fn subject_summaries_visible_omit_hidden_subjects() {
         let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
-        let public_only =
-            |visibility: &Visibility<&'static str>| matches!(visibility, Visibility::Public);
-        let member_view = |visibility: &Visibility<&'static str>| {
+        let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(visibility, Visibility::Public)
+        });
+        let member_view = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(
                 visibility,
                 Visibility::Public | Visibility::Restricted("members")
             )
-        };
+        });
 
         store.publish(
             PresenceUpdate::new(
@@ -1372,14 +1565,15 @@ mod tests {
     #[test]
     fn changes_since_visible_filters_published_and_expired_changes() {
         let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
-        let public_only =
-            |visibility: &Visibility<&'static str>| matches!(visibility, Visibility::Public);
-        let member_view = |visibility: &Visibility<&'static str>| {
+        let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(visibility, Visibility::Public)
+        });
+        let member_view = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(
                 visibility,
                 Visibility::Public | Visibility::Restricted("members")
             )
-        };
+        });
 
         store.publish(
             PresenceUpdate::new(
@@ -1491,14 +1685,15 @@ mod tests {
     #[test]
     fn watcher_cursor_polls_visible_changes_once() {
         let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
-        let member_visibility = |visibility: &Visibility<&'static str>| {
+        let member_visibility = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(
                 visibility,
                 Visibility::Public | Visibility::Restricted("ops")
             )
-        };
-        let public_visibility =
-            |visibility: &Visibility<&'static str>| matches!(visibility, Visibility::Public);
+        });
+        let public_visibility = by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(visibility, Visibility::Public)
+        });
 
         let public_address = PresenceAddress::new(7_u64, 9_u64, Some(3_u64));
         let restricted_address = PresenceAddress::new(8_u64, 9_u64, Some(4_u64));
@@ -1529,7 +1724,7 @@ mod tests {
             .poll_visible(&store, &public_visibility)
             .expect("visible changes should be queryable");
         assert_eq!(public_first_poll.len(), 1);
-        assert_eq!(public_watcher.sequence(), 1);
+        assert_eq!(public_watcher.sequence(), 2);
         assert!(matches!(
             public_watcher.status_visible(&store, &public_visibility),
             RetainedStatus::UpToDate
@@ -1541,7 +1736,7 @@ mod tests {
             .poll_visible(&store, &public_visibility)
             .expect("visible changes should be queryable");
         assert!(public_second_poll.is_empty());
-        assert_eq!(public_watcher.sequence(), 1);
+        assert_eq!(public_watcher.sequence(), 3);
 
         let mut member_watcher = WatcherCursor::new();
         let member_first_poll = member_watcher
@@ -2120,14 +2315,15 @@ mod tests {
         let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
-        let member_view = |visibility: &Visibility<&'static str>| {
+        let member_view = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(
                 visibility,
                 Visibility::Public | Visibility::Restricted("members")
             )
-        };
-        let public_only =
-            |visibility: &Visibility<&'static str>| matches!(visibility, Visibility::Public);
+        });
+        let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(visibility, Visibility::Public)
+        });
 
         assert_eq!(store.retract(&key), None);
 
@@ -2163,5 +2359,591 @@ mod tests {
                 visibility: Visibility::Restricted("members"),
             }) if retracted_key == &key
         ));
+    }
+
+    #[test]
+    fn visibility_policy_can_enforce_origin_scoped_private_entries() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let key = PresenceEntryKey::new(address.clone(), 100_u64);
+
+        store.publish(
+            PresenceUpdate::new(
+                address,
+                100_u64,
+                Visibility::Private,
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Acting),
+        );
+
+        let same_origin_policy =
+            |ctx: &VisibilityContext<'_, u64, u64, u64, u64, &'static str>| match ctx.visibility {
+                Visibility::Public => true,
+                Visibility::Private => *ctx.origin == 100_u64,
+                Visibility::Restricted(..) => false,
+            };
+        let other_origin_policy =
+            |ctx: &VisibilityContext<'_, u64, u64, u64, u64, &'static str>| match ctx.visibility {
+                Visibility::Public => true,
+                Visibility::Private => *ctx.origin == 200_u64,
+                Visibility::Restricted(..) => false,
+            };
+
+        assert!(store.snapshot_visible(&key, &same_origin_policy).is_some());
+        assert!(store.snapshot_visible(&key, &other_origin_policy).is_none());
+        assert_eq!(
+            store
+                .changes_since_visible(0, &same_origin_policy)
+                .expect("changes should be queryable")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .changes_since_visible(0, &other_origin_policy)
+                .expect("changes should be queryable")
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn visibility_narrowing_emits_redacted_hidden_change() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let key = PresenceEntryKey::new(address.clone(), 100_u64);
+        let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(visibility, Visibility::Public)
+        });
+        let admin_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(
+                visibility,
+                Visibility::Public | Visibility::Restricted("admins")
+            )
+        });
+
+        store.publish(
+            PresenceUpdate::new(
+                address.clone(),
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Observing),
+        );
+
+        let mut public_cursor = WatcherCursor::new();
+        let initial = public_cursor
+            .poll_visible(&store, &public_only)
+            .expect("initial public poll should succeed");
+        assert_eq!(initial.len(), 1);
+
+        // Entry narrows from Public to Restricted("admins") while changing activity.
+        store.publish(
+            PresenceUpdate::new(
+                address,
+                100_u64,
+                Visibility::Restricted("admins"),
+                Timestamp::new(20),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Editing),
+        );
+
+        assert!(matches!(
+            public_cursor.status_visible(&store, &public_only),
+            RetainedStatus::Pending
+        ));
+        let public_delta = public_cursor
+            .poll_visible(&store, &public_only)
+            .expect("visibility narrowing should be observable as Hidden");
+        assert_eq!(public_delta.len(), 1);
+        assert_eq!(public_delta[0].sequence, 2);
+        assert!(matches!(
+            &public_delta[0].kind,
+            StoreChangeKind::Hidden(StoreHidden {
+                key: hidden_key,
+                previous_visibility: Visibility::Public,
+            }) if hidden_key == &key
+        ));
+
+        // Admin observer still receives the full Published update.
+        let admin_delta = store
+            .changes_since_visible(1, &admin_only)
+            .expect("admin should see full update");
+        assert_eq!(admin_delta.len(), 1);
+        assert!(matches!(
+            &admin_delta[0].kind,
+            StoreChangeKind::Published(update)
+                if update.visibility == Visibility::Restricted("admins")
+        ));
+    }
+
+    #[test]
+    fn visibility_reentry_emits_complete_materialized_snapshot() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str, DemoFacet>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let key = PresenceEntryKey::new(address.clone(), 100_u64);
+        let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(visibility, Visibility::Public)
+        });
+        let owner_view = |ctx: &VisibilityContext<'_, u64, u64, u64, u64, &'static str>| {
+            matches!(ctx.visibility, Visibility::Public) || *ctx.origin == 100_u64
+        };
+
+        // #1: Public with Available, Editing, and Focus(1).
+        store.publish(
+            PresenceUpdate::new(
+                address.clone(),
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_availability(Availability::Available)
+            .set_activity(Activity::Editing)
+            .set_extension(DemoFacet::Focus(1)),
+        );
+
+        let mut public_cursor = WatcherCursor::new();
+        let initial = public_cursor
+            .poll_visible(&store, &public_only)
+            .expect("initial poll should succeed");
+        assert_eq!(initial.len(), 1);
+
+        // #2: Narrow to Private -> public watcher sees Hidden.
+        store.publish(PresenceUpdate::new(
+            address.clone(),
+            100_u64,
+            Visibility::Private,
+            Timestamp::new(20),
+            Expiry::Never,
+        ));
+        let hidden = public_cursor
+            .poll_visible(&store, &public_only)
+            .expect("narrowing poll should succeed");
+        assert_eq!(hidden.len(), 1);
+        assert!(matches!(
+            &hidden[0].kind,
+            StoreChangeKind::Hidden(StoreHidden {
+                key: hidden_key,
+                previous_visibility: Visibility::Public,
+            }) if hidden_key == &key
+        ));
+
+        // #3: While Private, update Activity to Acting and Focus(2).
+        store.publish(
+            PresenceUpdate::new(
+                address.clone(),
+                100_u64,
+                Visibility::Private,
+                Timestamp::new(30),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Acting)
+            .set_extension(DemoFacet::Focus(2)),
+        );
+        assert!(
+            public_cursor
+                .poll_visible(&store, &public_only)
+                .expect("private update poll should succeed")
+                .is_empty()
+        );
+
+        // #4: Widen back to Public with an empty visibility-only update.
+        store.publish(PresenceUpdate::new(
+            address.clone(),
+            100_u64,
+            Visibility::Public,
+            Timestamp::new(40),
+            Expiry::Never,
+        ));
+
+        assert!(matches!(
+            public_cursor.status_visible(&store, &public_only),
+            RetainedStatus::Pending
+        ));
+        let revealed = public_cursor
+            .poll_visible(&store, &public_only)
+            .expect("widening poll should succeed");
+        assert_eq!(revealed.len(), 1);
+        assert_eq!(revealed[0].sequence, 4);
+        match &revealed[0].kind {
+            StoreChangeKind::Revealed(snapshot) => {
+                assert_eq!(snapshot.address, address);
+                assert_eq!(snapshot.origin, 100_u64);
+                assert_eq!(snapshot.visibility, Visibility::Public);
+                assert_eq!(snapshot.observed_at, Timestamp::new(40));
+                assert_eq!(snapshot.availability(), Some(Availability::Available));
+                assert_eq!(snapshot.activity(), Some(Activity::Acting));
+                assert!(
+                    snapshot
+                        .facets
+                        .contains(&PresenceFacet::Extension(DemoFacet::Focus(2)))
+                );
+            }
+            other => panic!("expected Revealed snapshot on visibility re-entry, got {other:?}"),
+        }
+
+        // An observer who never lost visibility still receives the normal Published update.
+        let owner_changes = store
+            .changes_since_visible(3, &owner_view)
+            .expect("owner changes should be queryable");
+        assert_eq!(owner_changes.len(), 1);
+        assert!(matches!(
+            &owner_changes[0].kind,
+            StoreChangeKind::Published(update) if update.changes.is_empty()
+        ));
+
+        // #5: Subsequent mutation must not retroactively alter the historical Revealed snapshot at #4.
+        store.publish(
+            PresenceUpdate::new(
+                address,
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(50),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Idle),
+        );
+        let replay = store
+            .changes_since_visible(3, &public_only)
+            .expect("replay should succeed");
+        assert_eq!(replay.len(), 2);
+        assert!(matches!(
+            &replay[0].kind,
+            StoreChangeKind::Revealed(snapshot) if snapshot.activity() == Some(Activity::Acting)
+        ));
+        assert!(matches!(
+            &replay[1].kind,
+            StoreChangeKind::Published(update) if update.observed_at == Timestamp::new(50)
+        ));
+    }
+
+    #[test]
+    fn visibility_evaluation_uses_canonical_stored_key_consistently() {
+        use core::hash::{Hash, Hasher};
+
+        #[derive(Clone, Debug)]
+        struct OriginWithMeta {
+            id: u64,
+            team: &'static str,
+        }
+
+        impl PartialEq for OriginWithMeta {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+
+        impl Eq for OriginWithMeta {}
+
+        impl Hash for OriginWithMeta {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.id.hash(state);
+            }
+        }
+
+        let mut store = InMemoryStore::<u64, u64, u64, OriginWithMeta, ()>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let origin_team_a = OriginWithMeta { id: 1, team: "A" };
+        let origin_team_b = OriginWithMeta { id: 1, team: "B" };
+        let lookup_team_b = PresenceEntryKey::new(address.clone(), origin_team_b.clone());
+
+        let team_a_policy = |ctx: &VisibilityContext<'_, u64, u64, u64, OriginWithMeta, ()>| {
+            matches!(ctx.visibility, Visibility::Public) && ctx.origin.team == "A"
+        };
+        let team_b_policy = |ctx: &VisibilityContext<'_, u64, u64, u64, OriginWithMeta, ()>| {
+            matches!(ctx.visibility, Visibility::Public) && ctx.origin.team == "B"
+        };
+
+        // #1: Insert Private entry with canonical origin (id: 1, team: "A").
+        store.publish(
+            PresenceUpdate::new(
+                address.clone(),
+                origin_team_a,
+                Visibility::Private,
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Editing),
+        );
+
+        // #2: Widen to Public using an equal-by-id origin carrying team "B".
+        store.publish(PresenceUpdate::new(
+            address,
+            origin_team_b,
+            Visibility::Public,
+            Timestamp::new(20),
+            Expiry::Never,
+        ));
+
+        // Team B must neither see the snapshot nor receive a Revealed snapshot its policy rejects.
+        assert!(
+            store
+                .snapshot_visible(&lookup_team_b, &team_b_policy)
+                .is_none()
+        );
+        let team_b_changes = store
+            .changes_since_visible(0, &team_b_policy)
+            .expect("team B changes should be queryable");
+        assert!(team_b_changes.is_empty());
+
+        // Team A sees the canonical snapshot, the Revealed event, and the subsequent Retracted event.
+        let team_a_snapshot = store
+            .snapshot_visible(&lookup_team_b, &team_a_policy)
+            .expect("team A should see canonical snapshot");
+        assert_eq!(team_a_snapshot.origin.team, "A");
+
+        let team_a_changes = store
+            .changes_since_visible(0, &team_a_policy)
+            .expect("team A changes should be queryable");
+        assert_eq!(team_a_changes.len(), 1);
+        match &team_a_changes[0].kind {
+            StoreChangeKind::Revealed(snapshot) => {
+                assert_eq!(snapshot.origin.team, "A");
+                assert!(team_a_policy(&VisibilityContext::new(
+                    &snapshot.address,
+                    &snapshot.origin,
+                    &snapshot.visibility,
+                )));
+            }
+            other => panic!("expected Revealed for team A, got {other:?}"),
+        }
+
+        // #3: Retract using equal key with team "B" -> still emits canonical team "A".
+        assert_eq!(store.retract(&lookup_team_b), Some(3));
+        let team_a_retract = store
+            .changes_since_visible(2, &team_a_policy)
+            .expect("team A retraction should be queryable");
+        assert_eq!(team_a_retract.len(), 1);
+        assert!(matches!(
+            &team_a_retract[0].kind,
+            StoreChangeKind::Retracted(StoreRetracted { key, .. }) if key.origin.team == "A"
+        ));
+        assert!(
+            store
+                .changes_since_visible(2, &team_b_policy)
+                .expect("team B changes should be queryable")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn equal_visibility_labels_preserve_canonical_stored_visibility() {
+        #[derive(Clone, Debug)]
+        struct RoomLabel {
+            room: u64,
+            audience: &'static str,
+        }
+
+        impl PartialEq for RoomLabel {
+            fn eq(&self, other: &Self) -> bool {
+                self.room == other.room
+            }
+        }
+
+        impl Eq for RoomLabel {}
+
+        let mut store = InMemoryStore::<u64, u64, u64, u64, RoomLabel>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let key = PresenceEntryKey::new(address.clone(), 100_u64);
+
+        let audience_a = by_visibility_label(
+            |visibility: &Visibility<RoomLabel>| matches!(visibility, Visibility::Restricted(label) if label.audience == "A"),
+        );
+        let audience_b = by_visibility_label(
+            |visibility: &Visibility<RoomLabel>| matches!(visibility, Visibility::Restricted(label) if label.audience == "B"),
+        );
+
+        let mut cursor_a = WatcherCursor::new();
+        let mut cursor_b = WatcherCursor::new();
+
+        // #1: Publish Editing + Available for room 1, audience A.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address.clone(),
+                    100_u64,
+                    Visibility::Restricted(RoomLabel {
+                        room: 1,
+                        audience: "A",
+                    }),
+                    Timestamp::new(10),
+                    Expiry::Never,
+                )
+                .set_availability(Availability::Available)
+                .set_activity(Activity::Editing),
+            ),
+            PublishOutcome::Recorded(1)
+        );
+        assert_eq!(
+            cursor_a
+                .poll_visible(&store, &audience_a)
+                .expect("audience A initial poll should succeed")
+                .len(),
+            1
+        );
+        assert!(
+            cursor_b
+                .poll_visible(&store, &audience_b)
+                .expect("audience B initial poll should succeed")
+                .is_empty()
+        );
+
+        // Equal room label with audience B and no facet changes coalesces and preserves audience A.
+        assert_eq!(
+            store.publish(PresenceUpdate::new(
+                address.clone(),
+                100_u64,
+                Visibility::Restricted(RoomLabel {
+                    room: 1,
+                    audience: "B",
+                }),
+                Timestamp::new(15),
+                Expiry::Never,
+            )),
+            PublishOutcome::Refreshed
+        );
+        assert!(store.snapshot_visible(&key, &audience_a).is_some());
+        assert!(store.snapshot_visible(&key, &audience_b).is_none());
+
+        // #2: Equal room label with audience B plus an activity change preserves canonical audience A
+        // across stored snapshots, retained publishes, and removals.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address,
+                    100_u64,
+                    Visibility::Restricted(RoomLabel {
+                        room: 1,
+                        audience: "B",
+                    }),
+                    Timestamp::new(20),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Observing),
+            ),
+            PublishOutcome::Recorded(2)
+        );
+
+        let snap_a = store
+            .snapshot_visible(&key, &audience_a)
+            .expect("audience A should still see canonical snapshot");
+        assert!(matches!(
+            snap_a.visibility,
+            Visibility::Restricted(RoomLabel {
+                room: 1,
+                audience: "A"
+            })
+        ));
+        assert!(store.snapshot_visible(&key, &audience_b).is_none());
+
+        let delta_a = cursor_a
+            .poll_visible(&store, &audience_a)
+            .expect("audience A should see Observing update");
+        assert_eq!(delta_a.len(), 1);
+        assert!(matches!(
+            &delta_a[0].kind,
+            StoreChangeKind::Published(update)
+                if matches!(
+                    update.visibility,
+                    Visibility::Restricted(RoomLabel { room: 1, audience: "A" })
+                )
+        ));
+        assert!(
+            cursor_b
+                .poll_visible(&store, &audience_b)
+                .expect("audience B should not receive incomplete delta")
+                .is_empty()
+        );
+
+        // #3: Retraction is delivered to audience A and not audience B.
+        assert_eq!(store.retract(&key), Some(3));
+        let retract_a = cursor_a
+            .poll_visible(&store, &audience_a)
+            .expect("audience A should receive retraction");
+        assert_eq!(retract_a.len(), 1);
+        assert!(matches!(
+            &retract_a[0].kind,
+            StoreChangeKind::Retracted(StoreRetracted {
+                visibility: Visibility::Restricted(RoomLabel {
+                    room: 1,
+                    audience: "A",
+                }),
+                ..
+            })
+        ));
+        assert!(
+            cursor_b
+                .poll_visible(&store, &audience_b)
+                .expect("audience B should receive no retraction")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn poll_visible_advances_past_invisible_changes_to_avoid_spurious_gap() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(visibility, Visibility::Public)
+        });
+
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new(1_u64, 9_u64, Some(10_u64)),
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(1),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Observing),
+        );
+
+        let mut public_cursor = WatcherCursor::new();
+        let first = public_cursor
+            .poll_visible(&store, &public_only)
+            .expect("initial poll should succeed");
+        assert_eq!(first.len(), 1);
+        assert_eq!(public_cursor.sequence(), 1);
+
+        // Publish several non-visible restricted updates.
+        for (index, activity) in [Activity::Observing, Activity::Navigating, Activity::Editing]
+            .into_iter()
+            .enumerate()
+        {
+            store.publish(
+                PresenceUpdate::new(
+                    PresenceAddress::new(2_u64, 9_u64, Some(11_u64)),
+                    101_u64,
+                    Visibility::Restricted("internal"),
+                    Timestamp::new((index as u64) + 2),
+                    Expiry::Never,
+                )
+                .set_activity(activity),
+            );
+        }
+
+        // Polling advances cursor to store tail (#4) even though 0 changes were visible.
+        let empty = public_cursor
+            .poll_visible(&store, &public_only)
+            .expect("poll over invisible changes should succeed");
+        assert!(empty.is_empty());
+        assert_eq!(public_cursor.sequence(), 4);
+
+        // Compacting through #4 must not produce a spurious gap for this active cursor.
+        let compacted = store.compact_changes_through(4);
+        assert_eq!(compacted, 4);
+        assert!(matches!(
+            public_cursor.status_visible(&store, &public_only),
+            RetainedStatus::UpToDate
+        ));
+        let after_compact = public_cursor
+            .poll_visible(&store, &public_only)
+            .expect("active cursor should remain valid after compaction");
+        assert!(after_compact.is_empty());
     }
 }
