@@ -22,7 +22,12 @@ policy.
 
 The crate now provides:
 
-- a `VisibilityPolicy` trait implemented for closures
+- a `VisibilityPolicy` trait implemented for closures over
+  `VisibilityContext` (`address`, `origin`, and `visibility`), so callers can
+  enforce origin-scoped `Visibility::Private` rules as well as subject- or
+  context-aware policies
+- `by_visibility_label` / `LabelVisibilityPolicy` for ergonomic label-only
+  predicates
 - filtered snapshot APIs
 - filtered subject-summary APIs
 

@@ -21,9 +21,21 @@ visibility safely.
 
 The store:
 
-- retains visibility labels on expiry-driven removals
+- retains visibility labels on expiry-driven and retraction-driven removals
+- retains the prior visibility label and post-update materialized snapshot when
+  a published update changes an entry's visibility, translating transitions per
+  observer on visibility-filtered queries:
+  - visible to non-visible synthesizes a redacted
+    `StoreChangeKind::Hidden(StoreHidden)` so incremental watchers drop the
+    entry without learning its new visibility label or facets
+  - non-visible to visible synthesizes `StoreChangeKind::Revealed` carrying the
+    complete materialized `PresenceSnapshot` at that sequence so watchers can
+    reconstruct facets asserted before or while the entry was hidden even when
+    the widening update carries no facet changes
 - exposes `changes_since_visible`
-- exposes `has_visible_changes_since`
+- exposes `visible_change_status_since` (treating pending `Hidden` and
+  `Revealed` transitions as `RetainedStatus::Pending` to stay consistent with
+  `changes_since_visible`)
 
 The crate still does not own the visibility policy itself. Callers supply that
 policy through the same `VisibilityPolicy` seam used by snapshot and projection

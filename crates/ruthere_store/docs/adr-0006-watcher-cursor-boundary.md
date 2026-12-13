@@ -25,7 +25,8 @@ The cursor:
 - owns only a store sequence position
 - supports unfiltered polling
 - supports visibility-aware polling
-- advances only when it returns retained changes
+- advances monotonically to the store's current sequence tail on any successful
+  poll (and never advances on `Err(RetainedGap)`)
 
 The cursor intentionally does not own:
 
@@ -40,9 +41,14 @@ The cursor intentionally does not own:
 1. A new watcher cursor starts at sequence `0`.
 2. A watcher cursor may also start from an explicit existing sequence.
 3. Polling returns retained changes with `sequence > cursor.sequence`.
-4. After a non-empty poll, the cursor advances to the newest returned
-   sequence.
-5. After an empty poll, the cursor position does not change.
+4. After any successful poll (including an empty poll over non-visible
+   changes), the cursor advances monotonically to `store.last_sequence()` so
+   compaction of non-visible traffic does not force a spurious `RetainedGap`.
+   Because excluded changes are skipped, a cursor belongs to one logical
+   observer view: widening permissions requires rebuilding baseline state from
+   materialized reads before continuing incremental polling.
+5. When polling returns `Err(RetainedGap)`, the cursor position does not
+   change until the caller explicitly rebuilds baseline state and resets it.
 
 ## Consequences
 

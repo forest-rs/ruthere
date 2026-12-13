@@ -17,8 +17,9 @@ use ruthere_core::{
 };
 use ruthere_server::{
     PresenceServer, StoreChange, StoreChangeKind, VisibilityPolicy, WatcherCursor,
+    by_visibility_label,
 };
-use ruthere_store::{RetainedGap, RetainedStatus};
+use ruthere_store::RetainedGap;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct SubjectId(&'static str);
@@ -80,14 +81,15 @@ fn main() {
         .with_visibility(Visibility::Public)
         .with_expiry_policy(ExpiryPolicy::After(69));
 
-    let member_view = |visibility: &Visibility<&'static str>| {
+    let member_view = by_visibility_label(|visibility: &Visibility<&'static str>| {
         matches!(
             visibility,
             Visibility::Public | Visibility::Restricted("doc-members")
         )
-    };
-    let public_only =
-        |visibility: &Visibility<&'static str>| matches!(visibility, Visibility::Public);
+    });
+    let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+        matches!(visibility, Visibility::Public)
+    });
 
     let mut member_cursor = server.watcher_cursor();
     let mut public_cursor = server.watcher_cursor();
@@ -297,21 +299,16 @@ fn poll_viewer<P>(
     cursor: &mut WatcherCursor,
     visibility: &P,
 ) where
-    P: VisibilityPolicy<&'static str>,
+    P: VisibilityPolicy<SubjectId, ContextId, ResourceId, OriginId, &'static str>,
 {
     let before = cursor.sequence();
 
     ui.item(watcher);
     ui.detail("cursor before", &format!("#{before}"));
 
-    match server.pending_status_visible(*cursor, visibility) {
-        RetainedStatus::UpToDate => {
-            ui.detail("changes", &ui.muted_value("none"));
-            ui.detail("cursor after", &format!("#{before}"));
-            ui.detail("summary refresh", &ui.muted_value("skipped"));
-            return;
-        }
-        RetainedStatus::Gap(gap) => {
+    let changes = match server.poll_visible(cursor, visibility) {
+        Ok(changes) => changes,
+        Err(gap) => {
             ui.detail("changes", &ui.warning_value("gap"));
             ui.detail("cursor after", &format!("#{before}"));
             ui.detail(
@@ -321,13 +318,19 @@ fn poll_viewer<P>(
             print_retained_gap(ui, gap);
             return;
         }
-        RetainedStatus::Pending => {}
-    }
-
-    let changes = server
-        .poll_visible(cursor, visibility)
-        .expect("pending status should make visible poll queryable");
+    };
     let after = cursor.sequence();
+
+    if changes.is_empty() {
+        ui.detail("changes", &ui.muted_value("none"));
+        if after == before {
+            ui.detail("cursor after", &format!("#{after}"));
+        } else {
+            ui.detail("cursor after", &ui.cursor_value(&format!("#{after}")));
+        }
+        ui.detail("summary refresh", &ui.muted_value("skipped"));
+        return;
+    }
 
     ui.detail("changes", &changes.len().to_string());
     ui.detail("cursor after", &ui.cursor_value(&format!("#{after}")));
@@ -416,6 +419,40 @@ fn print_change(ui: &Ui, change: &Change) {
             ));
             ui.subdetail("origin", retracted.key.origin.0);
             ui.subdetail("visibility", &ui.visibility_value(visibility));
+        }
+        StoreChangeKind::Hidden(hidden) => {
+            let subject = hidden.key.address.subject.0;
+            let resource = hidden
+                .key
+                .address
+                .resource
+                .as_ref()
+                .map_or("none", |resource| resource.0);
+            let visibility = visibility_label(&hidden.previous_visibility);
+
+            ui.subitem(&format!(
+                "#{} hidden {subject} via {resource}",
+                change.sequence
+            ));
+            ui.subdetail("origin", hidden.key.origin.0);
+            ui.subdetail("previous visibility", &ui.visibility_value(visibility));
+        }
+        StoreChangeKind::Revealed(snapshot) => {
+            let subject = snapshot.address.subject.0;
+            let resource = snapshot
+                .address
+                .resource
+                .as_ref()
+                .map_or("none", |resource| resource.0);
+            let visibility = visibility_label(&snapshot.visibility);
+
+            ui.subitem(&format!(
+                "#{} revealed {subject} via {resource}",
+                change.sequence
+            ));
+            ui.subdetail("origin", snapshot.origin.0);
+            ui.subdetail("visibility", &ui.visibility_value(visibility));
+            ui.subdetail("facets", &snapshot.facets.len().to_string());
         }
     }
 }

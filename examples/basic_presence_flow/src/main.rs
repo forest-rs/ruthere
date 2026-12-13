@@ -14,7 +14,7 @@ use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
 use ruthere_core::{Activity, Availability, Expiry, PresenceAddress, Timestamp, Visibility};
 use ruthere_store::{
     InMemoryStore, PresenceEntryKey, RetainedChanges, RetainedGap, StoreChange, StoreChangeKind,
-    SubjectPresenceSummary,
+    SubjectPresenceSummary, by_visibility_label,
 };
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -112,14 +112,15 @@ fn main() {
     ui.section("📡", "Retained Changes Since #0");
     print_change_query(&ui, store.changes_since(0), "no retained changes");
 
-    let member_view = |visibility: &Visibility<&'static str>| {
+    let member_view = by_visibility_label(|visibility: &Visibility<&'static str>| {
         matches!(
             visibility,
             Visibility::Public | Visibility::Restricted("doc-members")
         )
-    };
-    let public_only =
-        |visibility: &Visibility<&'static str>| matches!(visibility, Visibility::Public);
+    });
+    let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+        matches!(visibility, Visibility::Public)
+    });
     ui.section("🔐", "Visibility-Filtered Changes Since #0");
     ui.detail("viewer", "doc-members");
     let member_changes = store.changes_since_visible(0, &member_view);
@@ -438,6 +439,46 @@ fn print_change(
                 "visibility",
                 &ui.visibility_value(visibility_label(&retracted.visibility)),
             );
+        }
+        StoreChangeKind::Hidden(hidden) => {
+            let subject = hidden.key.address.subject.0;
+            let context = hidden.key.address.context.0;
+            let resource = hidden
+                .key
+                .address
+                .resource
+                .as_ref()
+                .map_or("none", |resource| resource.0);
+            let origin = hidden.key.origin.0;
+            ui.item(&format!("#{} hidden", change.sequence));
+            ui.detail("subject", subject);
+            ui.detail("context", context);
+            ui.detail("resource", resource);
+            ui.detail("origin", origin);
+            ui.detail(
+                "previous visibility",
+                &ui.visibility_value(visibility_label(&hidden.previous_visibility)),
+            );
+        }
+        StoreChangeKind::Revealed(snapshot) => {
+            let subject = snapshot.address.subject.0;
+            let context = snapshot.address.context.0;
+            let resource = snapshot
+                .address
+                .resource
+                .as_ref()
+                .map_or("none", |resource| resource.0);
+            let origin = snapshot.origin.0;
+            ui.item(&format!("#{} revealed", change.sequence));
+            ui.detail("subject", subject);
+            ui.detail("context", context);
+            ui.detail("resource", resource);
+            ui.detail("origin", origin);
+            ui.detail(
+                "visibility",
+                &ui.visibility_value(visibility_label(&snapshot.visibility)),
+            );
+            ui.detail("facets", &snapshot.facets.len().to_string());
         }
     }
 }
