@@ -20,8 +20,8 @@ use alloc::vec::Vec;
 use ruthere_core::{ExtensionFacet, Never, PresenceKey, PresenceUpdate, Timestamp};
 use ruthere_store::InMemoryStore;
 pub use ruthere_store::{
-    RetainedChanges, RetainedGap, RetainedResult, RetainedStatus, StoreChange, StoreChangeKind,
-    VisibilityPolicy, WatcherCursor,
+    PresenceEntryKey, PublishOutcome, RetainedChanges, RetainedGap, RetainedResult, RetainedStatus,
+    StoreChange, StoreChangeKind, StoreExpired, StoreRetracted, VisibilityPolicy, WatcherCursor,
 };
 mod traits;
 pub use traits::{PresenceIngress, PresenceWatch};
@@ -34,7 +34,7 @@ where
     C: PresenceKey,
     R: PresenceKey,
     I: PresenceKey,
-    V: Clone,
+    V: Clone + PartialEq,
     E: ExtensionFacet,
 {
     store: InMemoryStore<S, C, R, I, V, E>,
@@ -46,7 +46,7 @@ where
     C: PresenceKey,
     R: PresenceKey,
     I: PresenceKey,
-    V: Clone,
+    V: Clone + PartialEq,
     E: ExtensionFacet,
 {
     fn default() -> Self {
@@ -62,7 +62,7 @@ where
     C: PresenceKey,
     R: PresenceKey,
     I: PresenceKey,
-    V: Clone,
+    V: Clone + PartialEq,
     E: ExtensionFacet,
 {
     /// Creates an empty process-local server.
@@ -108,14 +108,14 @@ where
         self.store
     }
 
-    /// Receives one presence update and returns the assigned sequence.
-    pub fn receive(&mut self, update: PresenceUpdate<S, C, R, I, V, E>) -> u64 {
+    /// Receives one presence update and returns its [`PublishOutcome`].
+    pub fn receive(&mut self, update: PresenceUpdate<S, C, R, I, V, E>) -> PublishOutcome {
         self.store.publish(update)
     }
 
-    /// Receives multiple presence updates and returns the assigned sequences.
+    /// Receives multiple presence updates and returns each [`PublishOutcome`].
     #[must_use]
-    pub fn receive_all<It>(&mut self, updates: It) -> Vec<u64>
+    pub fn receive_all<It>(&mut self, updates: It) -> Vec<PublishOutcome>
     where
         It: IntoIterator<Item = PresenceUpdate<S, C, R, I, V, E>>,
     {
@@ -123,6 +123,12 @@ where
             .into_iter()
             .map(|update| self.receive(update))
             .collect()
+    }
+
+    /// Explicitly removes a stored entry before expiry, returning the assigned
+    /// sequence when an active entry existed.
+    pub fn retract(&mut self, key: &PresenceEntryKey<S, C, R, I>) -> Option<u64> {
+        self.store.retract(key)
     }
 
     /// Applies expiry and returns how many entries were removed.
@@ -190,11 +196,15 @@ where
     C: PresenceKey,
     R: PresenceKey,
     I: PresenceKey,
-    V: Clone,
+    V: Clone + PartialEq,
     E: ExtensionFacet,
 {
-    fn receive(&mut self, update: PresenceUpdate<S, C, R, I, V, E>) -> u64 {
+    fn receive(&mut self, update: PresenceUpdate<S, C, R, I, V, E>) -> PublishOutcome {
         Self::receive(self, update)
+    }
+
+    fn retract(&mut self, key: &PresenceEntryKey<S, C, R, I>) -> Option<u64> {
+        Self::retract(self, key)
     }
 
     fn last_sequence(&self) -> u64 {
@@ -212,7 +222,7 @@ where
     C: PresenceKey,
     R: PresenceKey,
     I: PresenceKey,
-    V: Clone,
+    V: Clone + PartialEq,
     E: ExtensionFacet,
 {
     fn watcher_cursor(&self) -> WatcherCursor {
@@ -252,7 +262,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{PresenceIngress, PresenceServer, PresenceWatch, RetainedStatus};
+    use super::{
+        PresenceEntryKey, PresenceIngress, PresenceServer, PresenceWatch, PublishOutcome,
+        RetainedStatus, StoreChangeKind, StoreRetracted,
+    };
     use ruthere_core::{
         Activity, Availability, Expiry, PresenceAddress, PresenceUpdate, Timestamp, Visibility,
     };
@@ -260,11 +273,21 @@ mod tests {
     fn receive_through_ingress<S>(
         server: &mut S,
         update: PresenceUpdate<u64, u64, u64, u64, &'static str>,
-    ) -> u64
+    ) -> PublishOutcome
     where
         S: PresenceIngress<u64, u64, u64, u64, &'static str>,
     {
         server.receive(update)
+    }
+
+    fn retract_through_ingress<S>(
+        server: &mut S,
+        key: &PresenceEntryKey<u64, u64, u64, u64>,
+    ) -> Option<u64>
+    where
+        S: PresenceIngress<u64, u64, u64, u64, &'static str>,
+    {
+        server.retract(key)
     }
 
     fn poll_visible_through_watch<S, P>(
@@ -283,7 +306,7 @@ mod tests {
     fn server_receives_updates_and_expires_entries() {
         let mut server = PresenceServer::<u64, u64, u64, u64, &'static str>::new();
 
-        let sequence = receive_through_ingress(
+        let outcome = receive_through_ingress(
             &mut server,
             PresenceUpdate::new(
                 PresenceAddress::new(7, 9, Some(3)),
@@ -295,7 +318,7 @@ mod tests {
             .set_availability(Availability::Available),
         );
 
-        assert_eq!(sequence, 1);
+        assert_eq!(outcome, PublishOutcome::Recorded(1));
         assert_eq!(server.len(), 1);
         assert_eq!(server.last_sequence(), 1);
 
@@ -411,10 +434,49 @@ mod tests {
     }
 
     #[test]
+    fn server_retracts_entries_through_ingress() {
+        let mut server = PresenceServer::<u64, u64, u64, u64, &'static str>::new();
+        let address = PresenceAddress::new(7, 9, Some(3));
+        let key = PresenceEntryKey::new(address.clone(), 11);
+
+        let outcome = receive_through_ingress(
+            &mut server,
+            PresenceUpdate::new(
+                address,
+                11,
+                Visibility::Restricted("members"),
+                Timestamp::new(100),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Acting),
+        );
+        assert_eq!(outcome, PublishOutcome::Recorded(1));
+
+        let retracted = retract_through_ingress(&mut server, &key);
+        assert_eq!(retracted, Some(2));
+        assert!(server.is_empty());
+
+        let mut cursor = server.watcher_cursor();
+        let changes = server
+            .poll(&mut cursor)
+            .expect("changes should be queryable");
+        assert_eq!(changes.len(), 2);
+        assert!(matches!(
+            &changes[1].kind,
+            StoreChangeKind::Retracted(StoreRetracted {
+                key: retracted_key,
+                visibility: Visibility::Restricted("members"),
+            }) if retracted_key == &key
+        ));
+    }
+
+    #[test]
     fn watcher_cursor_starts_at_retained_floor() {
         let mut server = PresenceServer::<u64, u64, u64, u64, ()>::new();
+        let activities = [Activity::Observing, Activity::Navigating, Activity::Editing];
 
-        for observed_at in 1_u64..=3 {
+        for (index, activity) in activities.into_iter().enumerate() {
+            let observed_at = (index as u64) + 1;
             server.receive(
                 PresenceUpdate::new(
                     PresenceAddress::new(7, 9, Some(3)),
@@ -423,7 +485,7 @@ mod tests {
                     Timestamp::new(observed_at),
                     Expiry::Never,
                 )
-                .set_activity(Activity::Observing),
+                .set_activity(activity),
             );
         }
 
@@ -442,8 +504,10 @@ mod tests {
     #[test]
     fn server_surfaces_gap_after_compaction() {
         let mut server = PresenceServer::<u64, u64, u64, u64, ()>::new();
+        let activities = [Activity::Observing, Activity::Navigating, Activity::Editing];
 
-        for observed_at in 1_u64..=3 {
+        for (index, activity) in activities.into_iter().enumerate() {
+            let observed_at = (index as u64) + 1;
             server.receive(
                 PresenceUpdate::new(
                     PresenceAddress::new(7, 9, Some(3)),
@@ -452,7 +516,7 @@ mod tests {
                     Timestamp::new(observed_at),
                     Expiry::Never,
                 )
-                .set_activity(Activity::Observing),
+                .set_activity(activity),
             );
         }
 

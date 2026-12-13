@@ -46,7 +46,7 @@ impl WatcherCursor {
         C: PresenceKey,
         R: PresenceKey,
         I: PresenceKey,
-        V: Clone,
+        V: Clone + PartialEq,
         E: ExtensionFacet,
     {
         store.change_status_since(self.sequence)
@@ -64,7 +64,7 @@ impl WatcherCursor {
         C: PresenceKey,
         R: PresenceKey,
         I: PresenceKey,
-        V: Clone,
+        V: Clone + PartialEq,
         E: ExtensionFacet,
         P: VisibilityPolicy<V>,
     {
@@ -83,7 +83,7 @@ impl WatcherCursor {
         C: PresenceKey,
         R: PresenceKey,
         I: PresenceKey,
-        V: Clone,
+        V: Clone + PartialEq,
         E: ExtensionFacet,
     {
         let changes = store.changes_since(self.sequence)?;
@@ -106,7 +106,7 @@ impl WatcherCursor {
         C: PresenceKey,
         R: PresenceKey,
         I: PresenceKey,
-        V: Clone,
+        V: Clone + PartialEq,
         E: ExtensionFacet,
         P: VisibilityPolicy<V>,
     {

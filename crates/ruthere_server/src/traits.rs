@@ -5,7 +5,10 @@ use alloc::vec::Vec;
 
 use ruthere_core::{ExtensionFacet, Never, PresenceUpdate, Timestamp};
 
-use crate::{RetainedChanges, RetainedStatus, VisibilityPolicy, WatcherCursor};
+use crate::{
+    PresenceEntryKey, PublishOutcome, RetainedChanges, RetainedStatus, VisibilityPolicy,
+    WatcherCursor,
+};
 
 /// Write-side ingest and lifecycle contract for a presence server.
 ///
@@ -16,9 +19,12 @@ pub trait PresenceIngress<S, C, R, I, V, E = Never>
 where
     E: ExtensionFacet,
 {
-    /// Receives one presence update and returns the assigned server-local
-    /// sequence.
-    fn receive(&mut self, update: PresenceUpdate<S, C, R, I, V, E>) -> u64;
+    /// Receives one presence update and returns its [`PublishOutcome`].
+    fn receive(&mut self, update: PresenceUpdate<S, C, R, I, V, E>) -> PublishOutcome;
+
+    /// Explicitly removes a stored entry before expiry, returning the assigned
+    /// server-local sequence when an active entry existed.
+    fn retract(&mut self, key: &PresenceEntryKey<S, C, R, I>) -> Option<u64>;
 
     /// Returns the most recently assigned server-local sequence.
     fn last_sequence(&self) -> u64;
@@ -26,8 +32,8 @@ where
     /// Applies expiry at `now` and returns how many entries were removed.
     fn expire(&mut self, now: Timestamp) -> usize;
 
-    /// Receives multiple presence updates and returns the assigned sequences.
-    fn receive_all<It>(&mut self, updates: It) -> Vec<u64>
+    /// Receives multiple presence updates and returns each [`PublishOutcome`].
+    fn receive_all<It>(&mut self, updates: It) -> Vec<PublishOutcome>
     where
         It: IntoIterator<Item = PresenceUpdate<S, C, R, I, V, E>>,
     {

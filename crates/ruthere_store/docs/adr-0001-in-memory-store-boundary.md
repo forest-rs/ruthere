@@ -34,15 +34,40 @@ The crate intentionally does not yet own:
 
 ## Reduction Rules
 
-1. A store entry is keyed by `(subject, context, resource, origin)`.
-2. Publishing an update replaces store metadata for that entry with the update's
-   visibility, observed time, and expiry.
-3. Facet `Set` operations upsert by facet kind.
-4. Facet `Clear` operations remove the matching facet kind.
-5. Publish order is authoritative within one store instance. The assigned store
-   sequence records that order.
-6. Expiry removes whole entries. Partial facet expiry is out of scope for this
-   first slice.
+1. A store entry is keyed by `(subject, context, resource, origin)`. While an
+   entry remains live, its first-inserted `(address, origin)` key is canonical
+   for stored snapshots, retained change events, visibility evaluation, and
+   removal events. Likewise, whenever an incoming `visibility` compares equal
+   to the stored `visibility` via `PartialEq`, the stored canonical visibility
+   value is preserved across snapshots, retained publishes, and removals so
+   auxiliary fields ignored by `PartialEq` cannot silently drift.
+2. Staleness uses a single entry-level `observed_at` watermark (updated by both
+   recorded publishes and liveness refreshes), not per-facet timestamps. An
+   update whose `observed_at` is strictly older than the stored `observed_at`
+   is ignored (`PublishOutcome::IgnoredStale`), including a delayed clear or
+   facet edit older than a newer heartbeat from the same `(address, origin)`.
+   Equal `observed_at` timestamps apply in publish order.
+3. Non-stale updates replace store metadata (`visibility`, `observed_at`,
+   `expiry`) and apply the effective final operation for each facet kind in
+   deterministic insertion order.
+4. Exact equality (`PartialEq` on visibility labels and `ExtensionFacet`)
+   distinguishes semantic transitions from liveness-only refreshes:
+   - New entries and updates whose effective final state changes `visibility`,
+     adds/changes any non-`LastSeen` facet, or clears any existing facet
+     advance the store sequence and append a retained change
+     (`PublishOutcome::Recorded(seq)`).
+   - Updates to an existing entry whose effective final state only refreshes
+     `observed_at`, `expiry`, and/or `LastSeen` update liveness metadata in
+     place without churning non-`LastSeen` facets, advancing the sequence, or
+     appending to the retained change log (`PublishOutcome::Refreshed`).
+5. Entries can be removed either automatically via `expire` (when a finite
+   expiry deadline elapses) or explicitly before expiry via `retract`. Both
+   remove whole entries, record a retained change carrying the entry's last
+   visibility label (`StoreChangeKind::Expired` vs.
+   `StoreChangeKind::Retracted`), and free all per-entry state immediately
+   without retaining tombstones. A delayed publish arriving after removal is
+   therefore treated as a fresh entry. Partial facet expiry and bounded
+   tombstone fencing remain out of scope for the local in-memory store.
 
 ## Consequences
 

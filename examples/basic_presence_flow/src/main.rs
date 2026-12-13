@@ -70,25 +70,34 @@ fn main() {
         .with_visibility(Visibility::Restricted("doc-members"))
         .with_expiry_policy(ExpiryPolicy::After(15));
 
-    let first_sequence = store.publish(
-        alice_browser
-            .heartbeat_at(Timestamp::new(100))
-            .set_availability(Availability::Available)
-            .set_activity(Activity::Observing),
-    );
+    let first_sequence = store
+        .publish(
+            alice_browser
+                .heartbeat_at(Timestamp::new(100))
+                .set_availability(Availability::Available)
+                .set_activity(Activity::Observing),
+        )
+        .sequence()
+        .expect("initial browser publish should be recorded");
 
-    let second_sequence = store.publish(
-        alice_browser
-            .heartbeat_at(Timestamp::new(110))
-            .set_activity(Activity::Editing),
-    );
+    let second_sequence = store
+        .publish(
+            alice_browser
+                .heartbeat_at(Timestamp::new(110))
+                .set_activity(Activity::Editing),
+        )
+        .sequence()
+        .expect("activity transition should be recorded");
 
-    let third_sequence = store.publish(
-        alice_mobile
-            .update_at(Timestamp::new(105))
-            .set_availability(Availability::Away)
-            .set_activity(Activity::Observing),
-    );
+    let third_sequence = store
+        .publish(
+            alice_mobile
+                .update_at(Timestamp::new(105))
+                .set_availability(Availability::Away)
+                .set_activity(Activity::Observing),
+        )
+        .sequence()
+        .expect("initial mobile publish should be recorded");
 
     ui.banner("🧭", "Basic Presence Flow");
     ui.kv(
@@ -408,6 +417,26 @@ fn print_change(
             ui.detail(
                 "visibility",
                 &ui.visibility_value(visibility_label(&expired.visibility)),
+            );
+        }
+        StoreChangeKind::Retracted(retracted) => {
+            let subject = retracted.key.address.subject.0;
+            let context = retracted.key.address.context.0;
+            let resource = retracted
+                .key
+                .address
+                .resource
+                .as_ref()
+                .map_or("none", |resource| resource.0);
+            let origin = retracted.key.origin.0;
+            ui.item(&format!("#{} retracted", change.sequence));
+            ui.detail("subject", subject);
+            ui.detail("context", context);
+            ui.detail("resource", resource);
+            ui.detail("origin", origin);
+            ui.detail(
+                "visibility",
+                &ui.visibility_value(visibility_label(&retracted.visibility)),
             );
         }
     }
