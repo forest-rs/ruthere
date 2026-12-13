@@ -37,12 +37,31 @@ The projection layer intentionally does not yet own:
 ## Projection Rules
 
 1. Raw snapshots remain the source material and are still directly accessible.
-2. Subject summaries group snapshots by `(subject, context)`.
-3. The default policy picks a dominant resource signal by activity first, then
-   availability, then recency.
-4. The summary headline fields are taken from the dominant resource when
-   present, with per-field fallback to the best available resource signal.
-5. Resource detail is preserved as a vector of underlying snapshots.
+2. Subject summaries group snapshots by `(subject, context)` in deterministic
+   first-encounter order.
+3. `SubjectProjectionPolicy` compares full `PresenceSnapshot` values via
+   `compare_dominance` (with optional `compare_availability` and
+   `compare_activity` overrides) so custom policies can weigh extension facets,
+   asserting origin authority, and resource identity alongside built-in facets.
+   When a policy returns `Ordering::Equal`, the store breaks ties
+   deterministically by each entry's last recorded semantic sequence. Because
+   store-local sequencing is intentionally kept out of `ruthere_core`'s
+   `PresenceSnapshot`, the store is authoritative for projected summaries under
+   policies that rely on that tie-breaker; consumers requiring independent
+   reconstruction from plain snapshots alone should provide a custom policy
+   with a total order over `PresenceSnapshot` fields.
+4. `DefaultSubjectProjectionPolicy` picks a dominant resource signal by
+   activity rank, then availability rank, deferring ties to the store's
+   recorded-sequence tie-breaker rather than liveness timestamps. Consequently,
+   default headline fields (`dominant_resource`, `dominant_origin`,
+   `availability`, `activity`) remain invariant across coalesced
+   `PublishOutcome::Refreshed` heartbeats while `observed_at` and `last_seen`
+   report the latest liveness timestamps. `activity_rank` and
+   `availability_rank` are exposed as composable helpers for custom policies.
+5. The summary headline fields are taken from the dominant resource when
+   present, with per-field fallback restricted to snapshots that actually
+   assert the missing availability or activity facet.
+6. Resource detail is preserved as a vector of underlying snapshots.
 
 ## Consequences
 

@@ -6,8 +6,8 @@
 use core::cmp::Ordering;
 
 use ruthere_core::{
-    Activity, Availability, ExtensionFacet, PresenceAddress, PresenceFacet, PresenceSnapshot,
-    PresenceUpdate, Timestamp, Visibility,
+    Activity, Availability, ExtensionFacet, PresenceAddress, PresenceSnapshot, PresenceUpdate,
+    Timestamp, Visibility,
 };
 use ruthere_store::{InMemoryStore, SubjectPresenceSummary, by_visibility_label};
 
@@ -250,50 +250,38 @@ fn print_snapshot(snapshot: &Snapshot) {
 }
 
 fn relationship(snapshot: &Snapshot) -> Option<SubjectResourceRelationship> {
-    snapshot.facets.iter().find_map(|facet| match facet {
-        PresenceFacet::Extension(ExampleFacet::Relationship(value)) => Some(*value),
-        PresenceFacet::Builtin(..)
-        | PresenceFacet::Extension(
-            ExampleFacet::ResourceClass(..)
-            | ExampleFacet::DeliveryStatus(..)
-            | ExampleFacet::TrackerLocation(..),
-        ) => None,
+    snapshot.extension_facets().find_map(|facet| match facet {
+        ExampleFacet::Relationship(value) => Some(*value),
+        ExampleFacet::ResourceClass(..)
+        | ExampleFacet::DeliveryStatus(..)
+        | ExampleFacet::TrackerLocation(..) => None,
     })
 }
 
 fn resource_class(snapshot: &Snapshot) -> Option<ResourceClass> {
-    snapshot.facets.iter().find_map(|facet| match facet {
-        PresenceFacet::Extension(ExampleFacet::ResourceClass(value)) => Some(*value),
-        PresenceFacet::Builtin(..)
-        | PresenceFacet::Extension(
-            ExampleFacet::Relationship(..)
-            | ExampleFacet::DeliveryStatus(..)
-            | ExampleFacet::TrackerLocation(..),
-        ) => None,
+    snapshot.extension_facets().find_map(|facet| match facet {
+        ExampleFacet::ResourceClass(value) => Some(*value),
+        ExampleFacet::Relationship(..)
+        | ExampleFacet::DeliveryStatus(..)
+        | ExampleFacet::TrackerLocation(..) => None,
     })
 }
 
 fn delivery_status(snapshot: &Snapshot) -> Option<DeliveryStatus> {
-    snapshot.facets.iter().find_map(|facet| match facet {
-        PresenceFacet::Extension(ExampleFacet::DeliveryStatus(value)) => Some(*value),
-        PresenceFacet::Builtin(..)
-        | PresenceFacet::Extension(
-            ExampleFacet::Relationship(..)
-            | ExampleFacet::ResourceClass(..)
-            | ExampleFacet::TrackerLocation(..),
-        ) => None,
+    snapshot.extension_facets().find_map(|facet| match facet {
+        ExampleFacet::DeliveryStatus(value) => Some(*value),
+        ExampleFacet::Relationship(..)
+        | ExampleFacet::ResourceClass(..)
+        | ExampleFacet::TrackerLocation(..) => None,
     })
 }
 
 fn tracker_location(snapshot: &Snapshot) -> Option<&'static str> {
-    snapshot.facets.iter().find_map(|facet| match facet {
-        PresenceFacet::Extension(ExampleFacet::TrackerLocation(value)) => Some(*value),
-        PresenceFacet::Builtin(..)
-        | PresenceFacet::Extension(
-            ExampleFacet::Relationship(..)
-            | ExampleFacet::ResourceClass(..)
-            | ExampleFacet::DeliveryStatus(..),
-        ) => None,
+    snapshot.extension_facets().find_map(|facet| match facet {
+        ExampleFacet::TrackerLocation(value) => Some(*value),
+        ExampleFacet::Relationship(..)
+        | ExampleFacet::ResourceClass(..)
+        | ExampleFacet::DeliveryStatus(..) => None,
     })
 }
 

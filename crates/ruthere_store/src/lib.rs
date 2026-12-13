@@ -26,7 +26,7 @@ pub use cursor::WatcherCursor;
 pub use projection::{
     DefaultSubjectProjectionPolicy, SubjectPresenceSummary, SubjectProjectionPolicy,
 };
-use projection::{group_snapshots_by_subject, summarize_subject};
+use projection::{SequencedSnapshot, group_snapshots_by_subject, summarize_subject};
 pub use retained::{RetainedGap, RetainedResult, RetainedStatus};
 use ruthere_core::{
     BuiltinFacet, Expiry, ExtensionFacet, FacetChange, Never, PresenceAddress, PresenceFacet,
@@ -122,6 +122,9 @@ where
     visibility: Visibility<V>,
     observed_at: Timestamp,
     expiry: Expiry,
+    /// Store sequence of the most recent recorded semantic change on this
+    /// entry (untouched by coalesced liveness refreshes).
+    last_recorded_sequence: u64,
     /// Stored in deterministic first-insertion order so snapshot equality and
     /// materialization order never drift across resizes or coalesced updates.
     facets: Vec<(PresenceFacetKind<E::Kind>, PresenceFacet<E>)>,
@@ -132,11 +135,17 @@ where
     V: Clone + PartialEq,
     E: ExtensionFacet,
 {
-    fn new(visibility: Visibility<V>, observed_at: Timestamp, expiry: Expiry) -> Self {
+    fn new(
+        visibility: Visibility<V>,
+        observed_at: Timestamp,
+        expiry: Expiry,
+        recorded_sequence: u64,
+    ) -> Self {
         Self {
             visibility,
             observed_at,
             expiry,
+            last_recorded_sequence: recorded_sequence,
             facets: Vec::new(),
         }
     }
@@ -216,11 +225,13 @@ where
         visibility: Visibility<V>,
         observed_at: Timestamp,
         expiry: Expiry,
+        recorded_sequence: u64,
         changes: Vec<FacetChange<E>>,
     ) {
         self.visibility = visibility;
         self.observed_at = observed_at;
         self.expiry = expiry;
+        self.last_recorded_sequence = recorded_sequence;
         self.apply_changes(changes);
     }
 
@@ -522,6 +533,7 @@ where
                         update.visibility,
                         update.observed_at,
                         update.expiry,
+                        sequence,
                         update.changes,
                     );
                     let visibility_transition = previous_visibility.map(|prev| {
@@ -561,8 +573,12 @@ where
                     },
                     visibility_transition: None,
                 };
-                let mut state =
-                    SnapshotState::new(update.visibility, update.observed_at, update.expiry);
+                let mut state = SnapshotState::new(
+                    update.visibility,
+                    update.observed_at,
+                    update.expiry,
+                    sequence,
+                );
                 state.apply_changes(update.changes);
 
                 entry.insert(state);
@@ -749,12 +765,12 @@ where
         policy: &P,
     ) -> Option<SubjectPresenceSummary<S, C, R, I, V, E>>
     where
-        P: SubjectProjectionPolicy,
+        P: SubjectProjectionPolicy<S, C, R, I, V, E>,
     {
         let snapshots = self
-            .snapshots_in_context(context)
+            .sequenced_snapshots_in_context(context)
             .into_iter()
-            .filter(|snapshot| &snapshot.address.subject == subject)
+            .filter(|entry| &entry.snapshot.address.subject == subject)
             .collect::<Vec<_>>();
 
         group_snapshots_by_subject(snapshots)
@@ -795,12 +811,12 @@ where
     ) -> Option<SubjectPresenceSummary<S, C, R, I, V, E>>
     where
         VP: VisibilityPolicy<S, C, R, I, V>,
-        PP: SubjectProjectionPolicy,
+        PP: SubjectProjectionPolicy<S, C, R, I, V, E>,
     {
         let snapshots = self
-            .snapshots_in_context_visible(context, visibility)
+            .sequenced_snapshots_in_context_visible(context, visibility)
             .into_iter()
-            .filter(|snapshot| &snapshot.address.subject == subject)
+            .filter(|entry| &entry.snapshot.address.subject == subject)
             .collect::<Vec<_>>();
 
         group_snapshots_by_subject(snapshots)
@@ -828,9 +844,9 @@ where
         policy: &P,
     ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
     where
-        P: SubjectProjectionPolicy,
+        P: SubjectProjectionPolicy<S, C, R, I, V, E>,
     {
-        group_snapshots_by_subject(self.snapshots_in_context(context))
+        group_snapshots_by_subject(self.sequenced_snapshots_in_context(context))
             .into_iter()
             .map(|group| summarize_subject(group, policy))
             .collect()
@@ -865,9 +881,9 @@ where
     ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
     where
         VP: VisibilityPolicy<S, C, R, I, V>,
-        PP: SubjectProjectionPolicy,
+        PP: SubjectProjectionPolicy<S, C, R, I, V, E>,
     {
-        group_snapshots_by_subject(self.snapshots_in_context_visible(context, visibility))
+        group_snapshots_by_subject(self.sequenced_snapshots_in_context_visible(context, visibility))
             .into_iter()
             .map(|group| summarize_subject(group, policy))
             .collect()
@@ -906,6 +922,50 @@ where
         }
 
         expired_keys.len()
+    }
+
+    fn sequenced_snapshots_in_context(
+        &self,
+        context: &C,
+    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>> {
+        self.entries
+            .iter()
+            .filter_map(|(key, state)| {
+                if &key.address.context == context {
+                    Some(SequencedSnapshot {
+                        recorded_sequence: state.last_recorded_sequence,
+                        snapshot: self.materialize_snapshot(key, state),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn sequenced_snapshots_in_context_visible<P>(
+        &self,
+        context: &C,
+        visibility: &P,
+    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>>
+    where
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        self.entries
+            .iter()
+            .filter_map(|(key, state)| {
+                let vis_context =
+                    VisibilityContext::new(&key.address, &key.origin, &state.visibility);
+                if &key.address.context == context && visibility.allows(&vis_context) {
+                    Some(SequencedSnapshot {
+                        recorded_sequence: state.last_recorded_sequence,
+                        snapshot: self.materialize_snapshot(key, state),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     fn materialize_snapshot(
@@ -2945,5 +3005,284 @@ mod tests {
             .poll_visible(&store, &public_only)
             .expect("active cursor should remain valid after compaction");
         assert!(after_compact.is_empty());
+    }
+
+    #[test]
+    fn custom_projection_policy_can_rank_by_extension_facets_and_origin() {
+        use core::cmp::Ordering;
+
+        use super::{DefaultSubjectProjectionPolicy, SubjectProjectionPolicy};
+        use ruthere_core::PresenceSnapshot;
+
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        enum AgentFacet {
+            NeedsApproval,
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        enum AgentFacetKind {
+            NeedsApproval,
+        }
+
+        impl ExtensionFacet for AgentFacet {
+            type Kind = AgentFacetKind;
+
+            fn kind(&self) -> Self::Kind {
+                match self {
+                    Self::NeedsApproval => AgentFacetKind::NeedsApproval,
+                }
+            }
+        }
+
+        struct SupervisorAndAttentionPolicy;
+
+        impl
+            SubjectProjectionPolicy<
+                &'static str,
+                &'static str,
+                &'static str,
+                &'static str,
+                (),
+                AgentFacet,
+            > for SupervisorAndAttentionPolicy
+        {
+            fn compare_dominance(
+                &self,
+                left: &PresenceSnapshot<
+                    &'static str,
+                    &'static str,
+                    &'static str,
+                    &'static str,
+                    (),
+                    AgentFacet,
+                >,
+                right: &PresenceSnapshot<
+                    &'static str,
+                    &'static str,
+                    &'static str,
+                    &'static str,
+                    (),
+                    AgentFacet,
+                >,
+            ) -> Ordering {
+                let left_needs_approval = left
+                    .extension_facets()
+                    .any(|facet| matches!(facet, AgentFacet::NeedsApproval));
+                let right_needs_approval = right
+                    .extension_facets()
+                    .any(|facet| matches!(facet, AgentFacet::NeedsApproval));
+
+                let left_origin_rank = u8::from(left.origin == "runtime-supervisor");
+                let right_origin_rank = u8::from(right.origin == "runtime-supervisor");
+
+                left_needs_approval
+                    .cmp(&right_needs_approval)
+                    .then_with(|| left_origin_rank.cmp(&right_origin_rank))
+                    .then_with(|| DefaultSubjectProjectionPolicy.compare_dominance(left, right))
+            }
+        }
+
+        let mut store = InMemoryStore::<
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            (),
+            AgentFacet,
+        >::new();
+
+        // Agent self-reports Editing on worktree-a.
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new("agent-1", "repo-x", Some("worktree-a")),
+                "agent-self",
+                Visibility::Public,
+                Timestamp::new(100),
+                Expiry::Never,
+            )
+            .set_availability(Availability::Busy)
+            .set_activity(Activity::Editing),
+        );
+
+        // Runtime supervisor reports the agent is Idle and NeedsApproval on terminal-1
+        // without asserting availability (so fallback picks Busy from the other snapshot).
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new("agent-1", "repo-x", Some("terminal-1")),
+                "runtime-supervisor",
+                Visibility::Public,
+                Timestamp::new(101),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Idle)
+            .set_extension(AgentFacet::NeedsApproval),
+        );
+
+        let summary = store
+            .subject_summary_in_context_with_policy(
+                &"agent-1",
+                &"repo-x",
+                &SupervisorAndAttentionPolicy,
+            )
+            .expect("agent summary should exist");
+
+        assert_eq!(summary.dominant_resource, Some("terminal-1"));
+        assert_eq!(summary.dominant_origin, "runtime-supervisor");
+        assert_eq!(summary.activity, Some(Activity::Idle));
+        assert_eq!(summary.availability, Some(Availability::Busy));
+        assert_eq!(summary.resources.len(), 2);
+    }
+
+    #[test]
+    fn default_projection_ranks_availability_ahead_of_recency_when_activity_ties() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let desktop = PresenceAddress::new(1_u64, 42_u64, Some(10_u64));
+        let phone = PresenceAddress::new(1_u64, 42_u64, Some(11_u64));
+
+        // Older resource: Observing + Busy.
+        store.publish(
+            PresenceUpdate::new(
+                desktop,
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(100),
+                Expiry::Never,
+            )
+            .set_availability(Availability::Busy)
+            .set_activity(Activity::Observing),
+        );
+
+        // Newer resource: equal activity (Observing) + weaker availability (Away).
+        store.publish(
+            PresenceUpdate::new(
+                phone.clone(),
+                101_u64,
+                Visibility::Public,
+                Timestamp::new(120),
+                Expiry::Never,
+            )
+            .set_availability(Availability::Away)
+            .set_activity(Activity::Observing),
+        );
+
+        // Even a subsequent liveness heartbeat on the Away resource must not flip
+        // the headline from Busy to Away.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    phone,
+                    101_u64,
+                    Visibility::Public,
+                    Timestamp::new(140),
+                    Expiry::Never,
+                )
+                .set_last_seen(Timestamp::new(140)),
+            ),
+            PublishOutcome::Refreshed
+        );
+
+        let summary = store
+            .subject_summary_in_context(&1_u64, &42_u64)
+            .expect("subject summary should exist");
+
+        assert_eq!(summary.dominant_resource, Some(10_u64));
+        assert_eq!(summary.dominant_origin, 100_u64);
+        assert_eq!(summary.activity, Some(Activity::Observing));
+        assert_eq!(summary.availability, Some(Availability::Busy));
+        assert_eq!(summary.observed_at, Timestamp::new(140));
+    }
+
+    #[test]
+    fn heartbeat_does_not_flip_default_headline_on_tied_ranks() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let resource_a = PresenceAddress::new(1_u64, 42_u64, Some(10_u64));
+        let resource_b = PresenceAddress::new(1_u64, 42_u64, Some(11_u64));
+
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    resource_a.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(1),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Custom(1)),
+            ),
+            PublishOutcome::Recorded(1)
+        );
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    resource_b,
+                    101_u64,
+                    Visibility::Public,
+                    Timestamp::new(2),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Custom(2)),
+            ),
+            PublishOutcome::Recorded(2)
+        );
+
+        let mut cursor = WatcherCursor::new();
+        let _ = cursor.poll(&store).expect("initial poll should succeed");
+        assert_eq!(cursor.sequence(), 2);
+
+        let before = store
+            .subject_summary_in_context(&1_u64, &42_u64)
+            .expect("summary should exist");
+        assert_eq!(before.activity, Some(Activity::Custom(2)));
+        assert_eq!(before.dominant_resource, Some(11_u64));
+        assert_eq!(before.dominant_origin, 101_u64);
+
+        // Heartbeat on resource A at t=3 is coalesced; watcher stays UpToDate
+        // and the projected headline must remain Custom(2) / resource B.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    resource_a.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(3),
+                    Expiry::Never,
+                )
+                .set_last_seen(Timestamp::new(3)),
+            ),
+            PublishOutcome::Refreshed
+        );
+        assert!(matches!(cursor.status(&store), RetainedStatus::UpToDate));
+
+        let after_heartbeat = store
+            .subject_summary_in_context(&1_u64, &42_u64)
+            .expect("summary should exist");
+        assert_eq!(after_heartbeat.activity, Some(Activity::Custom(2)));
+        assert_eq!(after_heartbeat.dominant_resource, Some(11_u64));
+        assert_eq!(after_heartbeat.dominant_origin, 101_u64);
+        assert_eq!(after_heartbeat.observed_at, Timestamp::new(3));
+
+        // A recorded semantic transition on resource A advances its recorded
+        // sequence, updates the headline, and notifies watchers.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    resource_a,
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(4),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Custom(3)),
+            ),
+            PublishOutcome::Recorded(3)
+        );
+        assert!(matches!(cursor.status(&store), RetainedStatus::Pending));
+
+        let after_recorded = store
+            .subject_summary_in_context(&1_u64, &42_u64)
+            .expect("summary should exist");
+        assert_eq!(after_recorded.activity, Some(Activity::Custom(3)));
+        assert_eq!(after_recorded.dominant_resource, Some(10_u64));
+        assert_eq!(after_recorded.dominant_origin, 100_u64);
     }
 }
