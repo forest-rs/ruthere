@@ -14,14 +14,14 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use hashbrown::{HashMap, hash_map::Entry};
+use hashbrown::{HashMap, HashSet, hash_map::Entry};
 mod change;
 mod cursor;
 mod projection;
 mod retained;
 mod visibility;
 
-pub use change::{StoreChange, StoreChangeKind, StoreExpired};
+pub use change::{StoreChange, StoreChangeKind, StoreExpired, StoreRetracted};
 pub use cursor::WatcherCursor;
 pub use projection::{
     DefaultSubjectProjectionPolicy, SubjectPresenceSummary, SubjectProjectionPolicy,
@@ -29,10 +29,64 @@ pub use projection::{
 use projection::{group_snapshots_by_subject, summarize_subject};
 pub use retained::{RetainedGap, RetainedResult, RetainedStatus};
 use ruthere_core::{
-    Expiry, ExtensionFacet, FacetChange, Never, PresenceAddress, PresenceFacet, PresenceFacetKind,
-    PresenceKey, PresenceSnapshot, PresenceUpdate, Timestamp, Visibility,
+    BuiltinFacet, Expiry, ExtensionFacet, FacetChange, Never, PresenceAddress, PresenceFacet,
+    PresenceFacetKind, PresenceKey, PresenceSnapshot, PresenceUpdate, Timestamp, Visibility,
 };
 pub use visibility::VisibilityPolicy;
+
+/// Outcome of publishing one [`PresenceUpdate`] into an [`InMemoryStore`].
+///
+/// Separating recorded transitions from liveness-only refreshes and stale
+/// observations keeps heartbeat traffic from flooding the retained change log
+/// while preventing out-of-order updates from rewinding newer state.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PublishOutcome {
+    /// The update created an entry or changed its visibility or non-liveness
+    /// facets, and was appended to the retained change log at this sequence.
+    Recorded(u64),
+    /// The update refreshed an existing entry's liveness metadata
+    /// (`observed_at`, `expiry`, and/or `LastSeen`) without changing visibility
+    /// or any other facet.
+    ///
+    /// Stored state was updated in place without incrementing the store
+    /// sequence or appending a retained change record.
+    Refreshed,
+    /// The update was ignored because its `observed_at` timestamp was strictly
+    /// older than the existing entry's `observed_at`.
+    ///
+    /// Stored state and the retained change log were left untouched.
+    IgnoredStale,
+}
+
+impl PublishOutcome {
+    /// Returns the store sequence assigned when the update was recorded.
+    #[must_use]
+    pub const fn sequence(self) -> Option<u64> {
+        match self {
+            Self::Recorded(sequence) => Some(sequence),
+            Self::Refreshed | Self::IgnoredStale => None,
+        }
+    }
+
+    /// Returns `true` when the update was recorded in the retained change log.
+    #[must_use]
+    pub const fn is_recorded(self) -> bool {
+        matches!(self, Self::Recorded(..))
+    }
+
+    /// Returns `true` when the update refreshed liveness in place without
+    /// appending to the retained change log.
+    #[must_use]
+    pub const fn is_refreshed(self) -> bool {
+        matches!(self, Self::Refreshed)
+    }
+
+    /// Returns `true` when the update was ignored as stale.
+    #[must_use]
+    pub const fn is_ignored_stale(self) -> bool {
+        matches!(self, Self::IgnoredStale)
+    }
+}
 
 /// A fully qualified key for one stored presence entry.
 ///
@@ -66,12 +120,14 @@ where
     visibility: Visibility<V>,
     observed_at: Timestamp,
     expiry: Expiry,
-    facets: HashMap<PresenceFacetKind<E::Kind>, PresenceFacet<E>>,
+    /// Stored in deterministic first-insertion order so snapshot equality and
+    /// materialization order never drift across resizes or coalesced updates.
+    facets: Vec<(PresenceFacetKind<E::Kind>, PresenceFacet<E>)>,
 }
 
 impl<V, E> SnapshotState<V, E>
 where
-    V: Clone,
+    V: Clone + PartialEq,
     E: ExtensionFacet,
 {
     fn new(visibility: Visibility<V>, observed_at: Timestamp, expiry: Expiry) -> Self {
@@ -79,7 +135,77 @@ where
             visibility,
             observed_at,
             expiry,
-            facets: HashMap::new(),
+            facets: Vec::new(),
+        }
+    }
+
+    fn facet(&self, kind: &PresenceFacetKind<E::Kind>) -> Option<&PresenceFacet<E>> {
+        self.facets
+            .iter()
+            .find_map(|(stored_kind, facet)| (stored_kind == kind).then_some(facet))
+    }
+
+    fn contains_facet(&self, kind: &PresenceFacetKind<E::Kind>) -> bool {
+        self.facets
+            .iter()
+            .any(|(stored_kind, _)| stored_kind == kind)
+    }
+
+    fn upsert_facet(&mut self, kind: PresenceFacetKind<E::Kind>, facet: PresenceFacet<E>) {
+        if let Some((_, existing)) = self
+            .facets
+            .iter_mut()
+            .find(|(stored_kind, _)| *stored_kind == kind)
+        {
+            *existing = facet;
+        } else {
+            self.facets.push((kind, facet));
+        }
+    }
+
+    fn remove_facet(&mut self, kind: &PresenceFacetKind<E::Kind>) {
+        if let Some(index) = self
+            .facets
+            .iter()
+            .position(|(stored_kind, _)| stored_kind == kind)
+        {
+            self.facets.remove(index);
+        }
+    }
+
+    fn is_semantic_update(&self, visibility: &Visibility<V>, changes: &[FacetChange<E>]) -> bool {
+        if &self.visibility != visibility {
+            return true;
+        }
+
+        if changes.len() <= 1 {
+            return changes
+                .first()
+                .is_some_and(|change| self.is_semantic_change(change));
+        }
+
+        let mut seen_kinds = HashSet::with_capacity(changes.len());
+        for change in changes.iter().rev() {
+            let kind = facet_change_kind(change);
+            if !seen_kinds.insert(kind) {
+                continue;
+            }
+            if self.is_semantic_change(change) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn is_semantic_change(&self, change: &FacetChange<E>) -> bool {
+        match change {
+            FacetChange::Set(PresenceFacet::Builtin(BuiltinFacet::LastSeen(..))) => false,
+            FacetChange::Set(facet) => {
+                let kind = facet.kind();
+                self.facet(&kind) != Some(facet)
+            }
+            FacetChange::Clear(kind) => self.contains_facet(kind),
         }
     }
 
@@ -89,36 +215,72 @@ where
         observed_at: Timestamp,
         expiry: Expiry,
         changes: Vec<FacetChange<E>>,
-    ) -> bool {
-        let mut changed = visibility_may_have_changed(&self.visibility, &visibility);
-        changed |= self.observed_at != observed_at;
-        changed |= self.expiry != expiry;
-
+    ) {
         self.visibility = visibility;
         self.observed_at = observed_at;
         self.expiry = expiry;
-        changed |= self.apply_changes(changes);
-
-        changed
+        self.apply_changes(changes);
     }
 
-    fn apply_changes(&mut self, changes: Vec<FacetChange<E>>) -> bool {
-        let mut changed = false;
-
-        for change in changes {
-            match change {
-                FacetChange::Set(facet) => {
-                    let kind = facet.kind();
-                    changed |= facet_set_may_have_changed(&self.facets, &kind, &facet);
-                    self.facets.insert(kind, facet);
+    fn apply_refresh(
+        &mut self,
+        observed_at: Timestamp,
+        expiry: Expiry,
+        changes: Vec<FacetChange<E>>,
+    ) {
+        // Resolve the final LastSeen Set before mutating stored fields so a
+        // panicking ExtensionFacet::kind() leaves the entry untouched.
+        let last_seen_kind = PresenceFacetKind::Builtin(ruthere_core::BuiltinFacetKind::LastSeen);
+        let mut final_last_seen = None;
+        for change in changes.into_iter().rev() {
+            if facet_change_kind(&change) == last_seen_kind {
+                if let FacetChange::Set(facet) = change {
+                    final_last_seen = Some(facet);
                 }
-                FacetChange::Clear(kind) => {
-                    changed |= self.facets.remove(&kind).is_some();
-                }
+                break;
             }
         }
 
-        changed
+        self.observed_at = observed_at;
+        self.expiry = expiry;
+        if let Some(facet) = final_last_seen {
+            self.upsert_facet(last_seen_kind, facet);
+        }
+    }
+
+    fn apply_changes(&mut self, changes: Vec<FacetChange<E>>) {
+        if changes.len() <= 1 {
+            for change in changes {
+                self.apply_single_change(change);
+            }
+            return;
+        }
+
+        // Collapse redundant intermediate mutations per facet kind so only the
+        // effective final operation for each kind mutates stored facet order.
+        let mut last_index_by_kind = HashMap::with_capacity(changes.len());
+        for (index, change) in changes.iter().enumerate() {
+            last_index_by_kind.insert(facet_change_kind(change), index);
+        }
+
+        for (index, change) in changes.into_iter().enumerate() {
+            let kind = facet_change_kind(&change);
+            if last_index_by_kind.get(&kind) == Some(&index) {
+                self.apply_single_change(change);
+            }
+        }
+    }
+
+    fn apply_single_change(&mut self, change: FacetChange<E>) {
+        match change {
+            FacetChange::Set(facet) => {
+                let kind = facet.kind();
+                self.upsert_facet(kind, facet);
+            }
+            FacetChange::Clear(kind) => {
+                self.remove_facet(&kind);
+            }
+        }
     }
 }
 
@@ -130,7 +292,7 @@ where
     C: PresenceKey,
     R: PresenceKey,
     I: PresenceKey,
-    V: Clone,
+    V: Clone + PartialEq,
     E: ExtensionFacet,
 {
     next_sequence: u64,
@@ -145,7 +307,7 @@ where
     C: PresenceKey,
     R: PresenceKey,
     I: PresenceKey,
-    V: Clone,
+    V: Clone + PartialEq,
     E: ExtensionFacet,
 {
     fn default() -> Self {
@@ -164,7 +326,7 @@ where
     C: PresenceKey,
     R: PresenceKey,
     I: PresenceKey,
-    V: Clone,
+    V: Clone + PartialEq,
     E: ExtensionFacet,
 {
     /// Creates an empty in-memory store.
@@ -275,41 +437,112 @@ where
             .collect())
     }
 
-    /// Publishes an update into the store and returns the assigned sequence.
+    /// Publishes an update into the store and returns its [`PublishOutcome`].
     ///
-    /// Publish order is authoritative within one store instance.
-    pub fn publish(&mut self, update: PresenceUpdate<S, C, R, I, V, E>) -> u64 {
+    /// Updates for a new `(address, origin)` entry are always recorded, and
+    /// that entry's initial `(address, origin)` key remains canonical for
+    /// snapshots, retained changes, visibility evaluation, and removals while
+    /// the entry stays live. Likewise, when an update's `visibility` compares
+    /// equal to the stored `visibility` via [`PartialEq`], the stored canonical
+    /// visibility value is preserved across snapshots, retained publishes, and
+    /// removals. For an existing entry:
+    ///
+    /// - Staleness is evaluated against a single entry-level `observed_at`
+    ///   watermark (updated by both recorded publishes and liveness refreshes).
+    ///   If `update.observed_at` is strictly older than the stored
+    ///   `observed_at`, the update is ignored and [`PublishOutcome::IgnoredStale`]
+    ///   is returned—including delayed clears or facet edits older than a newer
+    ///   heartbeat from the same `(address, origin)`.
+    /// - If the effective final operation for every facet kind leaves
+    ///   `visibility` and all non-`LastSeen` facets unchanged (and clears no
+    ///   existing facet), the entry's liveness metadata is refreshed in place
+    ///   and [`PublishOutcome::Refreshed`] is returned without advancing the
+    ///   store sequence or appending to the retained change log.
+    /// - Otherwise, the entry is updated, the store sequence advances, the
+    ///   canonicalized update is appended to the retained change log, and
+    ///   [`PublishOutcome::Recorded`] is returned.
+    ///
+    /// Removed entries (`retract` / `expire`) do not retain tombstones: a
+    /// delayed publish arriving after removal is treated as a fresh entry.
+    pub fn publish(&mut self, mut update: PresenceUpdate<S, C, R, I, V, E>) -> PublishOutcome {
+        let key = PresenceEntryKey::new(update.address.clone(), update.origin.clone());
+        match self.entries.entry(key) {
+            Entry::Occupied(mut entry) => {
+                if update.observed_at < entry.get().observed_at {
+                    return PublishOutcome::IgnoredStale;
+                }
+
+                let semantic_changed = entry
+                    .get()
+                    .is_semantic_update(&update.visibility, &update.changes);
+                if semantic_changed {
+                    update.address = entry.key().address.clone();
+                    update.origin = entry.key().origin.clone();
+                    if entry.get().visibility == update.visibility {
+                        update.visibility = entry.get().visibility.clone();
+                    }
+                    let sequence = self.next_sequence.saturating_add(1);
+                    let recorded_change = StoreChange {
+                        sequence,
+                        kind: StoreChangeKind::Published(update.clone()),
+                    };
+                    let mut next_state = entry.get().clone();
+                    next_state.apply_update(
+                        update.visibility,
+                        update.observed_at,
+                        update.expiry,
+                        update.changes,
+                    );
+
+                    *entry.get_mut() = next_state;
+                    self.next_sequence = sequence;
+                    self.changes.push(recorded_change);
+                    PublishOutcome::Recorded(sequence)
+                } else {
+                    entry.get_mut().apply_refresh(
+                        update.observed_at,
+                        update.expiry,
+                        update.changes,
+                    );
+                    PublishOutcome::Refreshed
+                }
+            }
+            Entry::Vacant(entry) => {
+                let sequence = self.next_sequence.saturating_add(1);
+                let recorded_change = StoreChange {
+                    sequence,
+                    kind: StoreChangeKind::Published(update.clone()),
+                };
+                let mut state =
+                    SnapshotState::new(update.visibility, update.observed_at, update.expiry);
+                state.apply_changes(update.changes);
+
+                entry.insert(state);
+                self.next_sequence = sequence;
+                self.changes.push(recorded_change);
+                PublishOutcome::Recorded(sequence)
+            }
+        }
+    }
+
+    /// Explicitly removes a stored entry before expiry and records a
+    /// [`StoreChangeKind::Retracted`] change.
+    ///
+    /// Returns `Some(sequence)` when an active entry existed and was removed,
+    /// or `None` when no entry was stored for `key`. Retraction frees all
+    /// per-entry state immediately without retaining a tombstone.
+    pub fn retract(&mut self, key: &PresenceEntryKey<S, C, R, I>) -> Option<u64> {
+        let (stored_key, removed) = self.entries.remove_entry(key)?;
         self.next_sequence = self.next_sequence.saturating_add(1);
         let sequence = self.next_sequence;
         self.changes.push(StoreChange {
             sequence,
-            kind: StoreChangeKind::Published(update.clone()),
+            kind: StoreChangeKind::Retracted(StoreRetracted {
+                key: stored_key,
+                visibility: removed.visibility,
+            }),
         });
-
-        let PresenceUpdate {
-            address,
-            origin,
-            visibility,
-            observed_at,
-            expiry,
-            changes,
-        } = update;
-
-        let key = PresenceEntryKey::new(address, origin);
-        match self.entries.entry(key) {
-            Entry::Occupied(entry) => {
-                entry
-                    .into_mut()
-                    .apply_update(visibility, observed_at, expiry, changes);
-            }
-            Entry::Vacant(entry) => {
-                let mut state = SnapshotState::new(visibility, observed_at, expiry);
-                state.apply_changes(changes);
-                entry.insert(state);
-            }
-        }
-
-        sequence
+        Some(sequence)
     }
 
     /// Returns a materialized snapshot for one stored entry.
@@ -319,8 +552,8 @@ where
         key: &PresenceEntryKey<S, C, R, I>,
     ) -> Option<PresenceSnapshot<S, C, R, I, V, E>> {
         self.entries
-            .get(key)
-            .map(|state| self.materialize_snapshot(key, state))
+            .get_key_value(key)
+            .map(|(stored_key, state)| self.materialize_snapshot(stored_key, state))
     }
 
     /// Returns a materialized snapshot for one stored entry when the supplied
@@ -334,13 +567,15 @@ where
     where
         P: VisibilityPolicy<V>,
     {
-        self.entries.get(key).and_then(|state| {
-            if visibility.allows(&state.visibility) {
-                Some(self.materialize_snapshot(key, state))
-            } else {
-                None
-            }
-        })
+        self.entries
+            .get_key_value(key)
+            .and_then(|(stored_key, state)| {
+                if visibility.allows(&state.visibility) {
+                    Some(self.materialize_snapshot(stored_key, state))
+                } else {
+                    None
+                }
+            })
     }
 
     /// Returns all stored snapshots for an addressed scope across origins.
@@ -622,7 +857,11 @@ where
             visibility: state.visibility.clone(),
             observed_at: state.observed_at,
             expiry: state.expiry,
-            facets: state.facets.values().cloned().collect(),
+            facets: state
+                .facets
+                .iter()
+                .map(|(_, facet)| facet.clone())
+                .collect(),
         }
     }
 
@@ -653,27 +892,13 @@ where
     }
 }
 
-fn visibility_may_have_changed<V>(current: &Visibility<V>, next: &Visibility<V>) -> bool {
-    !matches!(
-        (current, next),
-        (Visibility::Public, Visibility::Public) | (Visibility::Private, Visibility::Private)
-    )
-}
-
-fn facet_set_may_have_changed<K, E>(
-    facets: &HashMap<PresenceFacetKind<K>, PresenceFacet<E>>,
-    kind: &PresenceFacetKind<K>,
-    facet: &PresenceFacet<E>,
-) -> bool
+fn facet_change_kind<E>(change: &FacetChange<E>) -> PresenceFacetKind<E::Kind>
 where
-    K: Eq + core::hash::Hash,
     E: ExtensionFacet,
 {
-    match facet {
-        PresenceFacet::Builtin(new_builtin) => {
-            !matches!(facets.get(kind), Some(PresenceFacet::Builtin(existing)) if *existing == *new_builtin)
-        }
-        PresenceFacet::Extension(..) => true,
+    match change {
+        FacetChange::Set(facet) => facet.kind(),
+        FacetChange::Clear(kind) => kind.clone(),
     }
 }
 
@@ -688,6 +913,7 @@ where
     match &change.kind {
         StoreChangeKind::Published(update) => visibility.allows(&update.visibility),
         StoreChangeKind::Expired(expired) => visibility.allows(&expired.visibility),
+        StoreChangeKind::Retracted(retracted) => visibility.allows(&retracted.visibility),
     }
 }
 
@@ -696,8 +922,8 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::{
-        InMemoryStore, PresenceEntryKey, RetainedStatus, StoreChangeKind, StoreExpired,
-        WatcherCursor,
+        InMemoryStore, PresenceEntryKey, PublishOutcome, RetainedStatus, StoreChangeKind,
+        StoreExpired, StoreRetracted, WatcherCursor,
     };
     use ruthere_core::{
         Activity, Availability, Expiry, ExtensionFacet, PresenceAddress, PresenceFacet,
@@ -729,7 +955,7 @@ mod tests {
         let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
         let address = PresenceAddress::new(7_u64, 9_u64, Some(3_u64));
 
-        let sequence = store.publish(
+        let outcome = store.publish(
             PresenceUpdate::new(
                 address.clone(),
                 11_u64,
@@ -741,7 +967,7 @@ mod tests {
             .set_last_seen(Timestamp::new(19)),
         );
 
-        assert_eq!(sequence, 1);
+        assert_eq!(outcome, PublishOutcome::Recorded(1));
 
         store.publish(
             PresenceUpdate::new(
@@ -1332,8 +1558,10 @@ mod tests {
     #[test]
     fn compaction_surfaces_gap_and_requires_baseline_rebuild() {
         let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let activities = [Activity::Observing, Activity::Navigating, Activity::Editing];
 
-        for observed_at in 1_u64..=3 {
+        for (index, activity) in activities.into_iter().enumerate() {
+            let observed_at = (index as u64) + 1;
             store.publish(
                 PresenceUpdate::new(
                     PresenceAddress::new(1_u64, 9_u64, Some(10_u64)),
@@ -1342,7 +1570,7 @@ mod tests {
                     Timestamp::new(observed_at),
                     Expiry::Never,
                 )
-                .set_activity(Activity::Observing),
+                .set_activity(activity),
             );
         }
 
@@ -1373,5 +1601,567 @@ mod tests {
             .expect("cursor should be queryable after baseline rebuild");
         assert!(changes.is_empty());
         assert_eq!(watcher.sequence(), 3);
+    }
+
+    #[test]
+    fn liveness_only_heartbeat_refreshes_without_appending_change() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str, DemoFacet>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let key = PresenceEntryKey::new(address.clone(), 100_u64);
+
+        let first = store.publish(
+            PresenceUpdate::new(
+                address.clone(),
+                100_u64,
+                Visibility::Restricted("team"),
+                Timestamp::new(10),
+                Expiry::At(Timestamp::new(30)),
+            )
+            .set_availability(Availability::Available)
+            .set_activity(Activity::Acting)
+            .set_last_seen(Timestamp::new(10))
+            .set_extension(DemoFacet::Focus(7)),
+        );
+        assert_eq!(first, PublishOutcome::Recorded(1));
+
+        let heartbeat = store.publish(
+            PresenceUpdate::new(
+                address.clone(),
+                100_u64,
+                Visibility::Restricted("team"),
+                Timestamp::new(20),
+                Expiry::At(Timestamp::new(50)),
+            )
+            .set_availability(Availability::Available)
+            .set_activity(Activity::Acting)
+            .set_last_seen(Timestamp::new(20))
+            .set_extension(DemoFacet::Focus(7)),
+        );
+        assert_eq!(heartbeat, PublishOutcome::Refreshed);
+        assert_eq!(store.last_sequence(), 1);
+        assert_eq!(
+            store
+                .changes_since(0)
+                .expect("changes should be queryable")
+                .len(),
+            1
+        );
+
+        let snapshot = store.snapshot(&key).expect("entry should remain stored");
+        assert_eq!(snapshot.observed_at, Timestamp::new(20));
+        assert_eq!(snapshot.expiry, Expiry::At(Timestamp::new(50)));
+        assert_eq!(snapshot.last_seen(), Some(Timestamp::new(20)));
+
+        // Changing an extension facet records a new semantic change.
+        let semantic = store.publish(
+            PresenceUpdate::new(
+                address,
+                100_u64,
+                Visibility::Restricted("team"),
+                Timestamp::new(25),
+                Expiry::At(Timestamp::new(60)),
+            )
+            .set_extension(DemoFacet::Focus(8)),
+        );
+        assert_eq!(semantic, PublishOutcome::Recorded(2));
+        assert_eq!(store.last_sequence(), 2);
+    }
+
+    #[test]
+    fn composed_noop_facet_changes_coalesce_as_refreshed() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let key = PresenceEntryKey::new(address.clone(), 100_u64);
+
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(10),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Editing)
+                .set_last_seen(Timestamp::new(10)),
+            ),
+            PublishOutcome::Recorded(1)
+        );
+
+        // Intermediate overwrite back to the stored Editing state is a no-op refresh.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(11),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Idle)
+                .set_activity(Activity::Editing),
+            ),
+            PublishOutcome::Refreshed
+        );
+
+        // Clear followed by re-setting the same value is also a no-op refresh.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(12),
+                    Expiry::Never,
+                )
+                .clear_activity()
+                .set_activity(Activity::Editing),
+            ),
+            PublishOutcome::Refreshed
+        );
+
+        // Setting then clearing an absent facet leaves it absent -> Refreshed.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(13),
+                    Expiry::Never,
+                )
+                .set_availability(Availability::Busy)
+                .clear_availability(),
+            ),
+            PublishOutcome::Refreshed
+        );
+
+        // Clearing then re-setting LastSeen is still liveness-only -> Refreshed.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(14),
+                    Expiry::Never,
+                )
+                .clear_last_seen()
+                .set_last_seen(Timestamp::new(14)),
+            ),
+            PublishOutcome::Refreshed
+        );
+        assert_eq!(store.last_sequence(), 1);
+
+        // Setting then clearing a present facet actually removes it -> Recorded.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(15),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Idle)
+                .clear_activity(),
+            ),
+            PublishOutcome::Recorded(2)
+        );
+        assert_eq!(
+            store
+                .snapshot(&key)
+                .expect("entry should remain stored")
+                .activity(),
+            None
+        );
+
+        // Setting then clearing present LastSeen removes it -> Recorded.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address,
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(16),
+                    Expiry::Never,
+                )
+                .set_last_seen(Timestamp::new(16))
+                .clear_last_seen(),
+            ),
+            PublishOutcome::Recorded(3)
+        );
+        assert_eq!(
+            store
+                .snapshot(&key)
+                .expect("entry should remain stored")
+                .last_seen(),
+            None
+        );
+    }
+
+    #[test]
+    fn coalesced_noop_with_temporary_extensions_preserves_snapshot_equality() {
+        #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+        enum MultiFacet {
+            Slot(u16, u64),
+        }
+
+        impl ExtensionFacet for MultiFacet {
+            type Kind = u16;
+
+            fn kind(&self) -> Self::Kind {
+                match self {
+                    Self::Slot(kind, _) => *kind,
+                }
+            }
+        }
+
+        let mut store = InMemoryStore::<u64, u64, u64, u64, (), MultiFacet>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let key = PresenceEntryKey::new(address.clone(), 100_u64);
+
+        store.publish(
+            PresenceUpdate::new(
+                address.clone(),
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_availability(Availability::Available)
+            .set_activity(Activity::Editing)
+            .set_extension(MultiFacet::Slot(1, 10))
+            .set_extension(MultiFacet::Slot(2, 20)),
+        );
+
+        let before = store.snapshot(&key).expect("initial snapshot should exist");
+
+        // Temporarily insert and clear many extension facets while leaving final state unchanged.
+        let mut noop = PresenceUpdate::new(
+            address,
+            100_u64,
+            Visibility::Public,
+            Timestamp::new(10),
+            Expiry::Never,
+        );
+        for slot in 10_u16..40 {
+            noop = noop
+                .set_extension(MultiFacet::Slot(slot, u64::from(slot)))
+                .clear_extension(slot);
+        }
+
+        assert_eq!(store.publish(noop), PublishOutcome::Refreshed);
+        assert_eq!(store.last_sequence(), 1);
+        let after = store.snapshot(&key).expect("snapshot should still exist");
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn delayed_publish_after_retract_is_recorded_without_tombstones() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let key = PresenceEntryKey::new(address.clone(), 100_u64);
+
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(50),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Editing),
+            ),
+            PublishOutcome::Recorded(1)
+        );
+        assert_eq!(store.retract(&key), Some(2));
+        assert!(store.is_empty());
+
+        // Without tombstones, a delayed update arriving after retraction creates a fresh entry.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address,
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(49),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Observing),
+            ),
+            PublishOutcome::Recorded(3)
+        );
+        assert_eq!(
+            store
+                .snapshot(&key)
+                .expect("fresh entry should be stored")
+                .activity(),
+            Some(Activity::Observing)
+        );
+    }
+
+    #[test]
+    fn delayed_clear_older_than_newer_heartbeat_is_ignored_stale() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let key = PresenceEntryKey::new(address.clone(), 100_u64);
+
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(10),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Editing),
+            ),
+            PublishOutcome::Recorded(1)
+        );
+
+        // Heartbeat advances the entry-level observed_at watermark to t=30.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(30),
+                    Expiry::Never,
+                )
+                .set_last_seen(Timestamp::new(30)),
+            ),
+            PublishOutcome::Refreshed
+        );
+
+        // A delayed clear from t=20 is rejected against the entry-level watermark.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    address,
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(20),
+                    Expiry::Never,
+                )
+                .clear_activity(),
+            ),
+            PublishOutcome::IgnoredStale
+        );
+        assert_eq!(
+            store
+                .snapshot(&key)
+                .expect("entry should remain stored")
+                .activity(),
+            Some(Activity::Editing)
+        );
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn panicking_extension_facet_leaves_store_consistent() {
+        extern crate std;
+
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+        enum PanicFacet {
+            Ok(u64),
+            Boom,
+        }
+
+        impl ExtensionFacet for PanicFacet {
+            type Kind = u8;
+
+            fn kind(&self) -> Self::Kind {
+                match self {
+                    Self::Ok(..) => 1,
+                    Self::Boom => panic!("simulated panicking extension facet"),
+                }
+            }
+        }
+
+        let mut store = InMemoryStore::<u64, u64, u64, u64, (), PanicFacet>::new();
+        let addr_new = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let addr_existing = PresenceAddress::new(2_u64, 9_u64, Some(11_u64));
+        let key_existing = PresenceEntryKey::new(addr_existing.clone(), 100_u64);
+
+        // 1. Panic during initial publication leaves no entry, no sequence advance, and no retained change.
+        let initial_panic = catch_unwind(AssertUnwindSafe(|| {
+            store.publish(
+                PresenceUpdate::new(
+                    addr_new.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(10),
+                    Expiry::At(Timestamp::new(50)),
+                )
+                .set_extension(PanicFacet::Boom),
+            );
+        }));
+        assert!(initial_panic.is_err());
+        assert!(store.is_empty());
+        assert_eq!(store.last_sequence(), 0);
+        assert!(
+            store
+                .changes_since(0)
+                .expect("changes should be queryable")
+                .is_empty()
+        );
+
+        // 2. Establish a valid entry with finite expiry.
+        assert_eq!(
+            store.publish(
+                PresenceUpdate::new(
+                    addr_existing.clone(),
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(10),
+                    Expiry::At(Timestamp::new(50)),
+                )
+                .set_activity(Activity::Editing)
+                .set_extension(PanicFacet::Ok(1)),
+            ),
+            PublishOutcome::Recorded(1)
+        );
+        let before = store
+            .snapshot(&key_existing)
+            .expect("existing entry should be stored");
+        let mut cursor = WatcherCursor::from_sequence(1);
+
+        // 3. Panic during update after semantic change detection short-circuits
+        //    (activity change plus expiry change to Never) leaves stored state,
+        //    sequence, watcher status, and expiry behavior consistent.
+        let update_panic = catch_unwind(AssertUnwindSafe(|| {
+            store.publish(
+                PresenceUpdate::new(
+                    addr_existing,
+                    100_u64,
+                    Visibility::Public,
+                    Timestamp::new(20),
+                    Expiry::Never,
+                )
+                .set_extension(PanicFacet::Boom)
+                .set_activity(Activity::Idle),
+            );
+        }));
+        assert!(update_panic.is_err());
+        assert_eq!(store.last_sequence(), 1);
+        assert!(matches!(cursor.status(&store), RetainedStatus::UpToDate));
+        assert!(
+            cursor
+                .poll(&store)
+                .expect("cursor poll should remain valid")
+                .is_empty()
+        );
+        assert_eq!(store.snapshot(&key_existing), Some(before));
+
+        // Original deadline at t=50 must still expire cleanly without panicking.
+        assert_eq!(store.expire(Timestamp::new(50)), 1);
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn stale_observation_is_ignored_without_rewinding_state() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let key = PresenceEntryKey::new(address.clone(), 100_u64);
+
+        let recorded = store.publish(
+            PresenceUpdate::new(
+                address.clone(),
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(50),
+                Expiry::At(Timestamp::new(100)),
+            )
+            .set_activity(Activity::Editing),
+        );
+        assert_eq!(recorded, PublishOutcome::Recorded(1));
+
+        let stale = store.publish(
+            PresenceUpdate::new(
+                address.clone(),
+                100_u64,
+                Visibility::Private,
+                Timestamp::new(49),
+                Expiry::At(Timestamp::new(60)),
+            )
+            .set_activity(Activity::Idle),
+        );
+        assert_eq!(stale, PublishOutcome::IgnoredStale);
+        assert_eq!(store.last_sequence(), 1);
+
+        let snapshot = store.snapshot(&key).expect("entry should remain stored");
+        assert_eq!(snapshot.observed_at, Timestamp::new(50));
+        assert_eq!(snapshot.expiry, Expiry::At(Timestamp::new(100)));
+        assert_eq!(snapshot.visibility, Visibility::Public);
+        assert_eq!(snapshot.activity(), Some(Activity::Editing));
+
+        // Equal timestamp is not stale and still applies semantic changes.
+        let same_time = store.publish(
+            PresenceUpdate::new(
+                address,
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(50),
+                Expiry::At(Timestamp::new(100)),
+            )
+            .set_availability(Availability::Busy),
+        );
+        assert_eq!(same_time, PublishOutcome::Recorded(2));
+    }
+
+    #[test]
+    fn retract_removes_entry_and_emits_visible_retracted_change() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
+        let key = PresenceEntryKey::new(address.clone(), 100_u64);
+        let member_view = |visibility: &Visibility<&'static str>| {
+            matches!(
+                visibility,
+                Visibility::Public | Visibility::Restricted("members")
+            )
+        };
+        let public_only =
+            |visibility: &Visibility<&'static str>| matches!(visibility, Visibility::Public);
+
+        assert_eq!(store.retract(&key), None);
+
+        store.publish(
+            PresenceUpdate::new(
+                address,
+                100_u64,
+                Visibility::Restricted("members"),
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Acting),
+        );
+
+        let sequence = store.retract(&key);
+        assert_eq!(sequence, Some(2));
+        assert!(store.is_empty());
+        assert_eq!(store.retract(&key), None);
+
+        let member_changes = store
+            .changes_since_visible(1, &member_view)
+            .expect("member changes should be queryable");
+        let public_changes = store
+            .changes_since_visible(1, &public_only)
+            .expect("public changes should be queryable");
+
+        assert_eq!(member_changes.len(), 1);
+        assert_eq!(public_changes.len(), 0);
+        assert!(matches!(
+            &member_changes[0].kind,
+            StoreChangeKind::Retracted(StoreRetracted {
+                key: retracted_key,
+                visibility: Visibility::Restricted("members"),
+            }) if retracted_key == &key
+        ));
     }
 }

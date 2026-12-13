@@ -116,12 +116,15 @@ fn main() {
     );
 
     ui.section("1️⃣", "Restricted Edit Session Starts");
-    let sequence = server.receive(
-        alice_browser
-            .heartbeat_at(Timestamp::new(100))
-            .set_availability(Availability::Available)
-            .set_activity(Activity::Editing),
-    );
+    let sequence = server
+        .receive(
+            alice_browser
+                .heartbeat_at(Timestamp::new(100))
+                .set_availability(Availability::Available)
+                .set_activity(Activity::Editing),
+        )
+        .sequence()
+        .expect("initial edit publish should be recorded");
     print_publish(
         &ui,
         sequence,
@@ -146,12 +149,15 @@ fn main() {
     );
 
     ui.section("2️⃣", "Public Viewer Appears");
-    let sequence = server.receive(
-        bob_browser
-            .heartbeat_at(Timestamp::new(111))
-            .set_availability(Availability::Available)
-            .set_activity(Activity::Observing),
-    );
+    let sequence = server
+        .receive(
+            bob_browser
+                .heartbeat_at(Timestamp::new(111))
+                .set_availability(Availability::Available)
+                .set_activity(Activity::Observing),
+        )
+        .sequence()
+        .expect("public viewer publish should be recorded");
     print_publish(&ui, sequence, "bob arrives as a public observer", "public");
     poll_viewer(
         &ui,
@@ -171,12 +177,15 @@ fn main() {
     );
 
     ui.section("3️⃣", "Second Resource Joins");
-    let sequence = server.receive(
-        alice_mobile
-            .update_at(Timestamp::new(115))
-            .set_availability(Availability::Away)
-            .set_activity(Activity::Observing),
-    );
+    let sequence = server
+        .receive(
+            alice_mobile
+                .update_at(Timestamp::new(115))
+                .set_availability(Availability::Away)
+                .set_activity(Activity::Observing),
+        )
+        .sequence()
+        .expect("mobile join should be recorded");
     print_publish(
         &ui,
         sequence,
@@ -389,6 +398,23 @@ fn print_change(ui: &Ui, change: &Change) {
                 change.sequence
             ));
             ui.subdetail("origin", expired.key.origin.0);
+            ui.subdetail("visibility", &ui.visibility_value(visibility));
+        }
+        StoreChangeKind::Retracted(retracted) => {
+            let subject = retracted.key.address.subject.0;
+            let resource = retracted
+                .key
+                .address
+                .resource
+                .as_ref()
+                .map_or("none", |resource| resource.0);
+            let visibility = visibility_label(&retracted.visibility);
+
+            ui.subitem(&format!(
+                "#{} retracted {subject} via {resource}",
+                change.sequence
+            ));
+            ui.subdetail("origin", retracted.key.origin.0);
             ui.subdetail("visibility", &ui.visibility_value(visibility));
         }
     }

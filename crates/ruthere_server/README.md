@@ -12,7 +12,7 @@ projection queries.
 
 It also exposes two narrow contracts for future runtimes:
 
-- `PresenceIngress` for receiving updates and applying expiry
+- `PresenceIngress` for receiving updates, explicit retraction, and applying expiry
 - `PresenceWatch` for watcher cursor creation and gap-aware retained-change polling
 
 The richer store-backed read model intentionally remains on the concrete
@@ -23,7 +23,7 @@ The richer store-backed read model intentionally remains on the concrete
 ```rust
 use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
 use ruthere_core::{PresenceAddress, Timestamp, Visibility};
-use ruthere_server::PresenceServer;
+use ruthere_server::{PresenceServer, PublishOutcome};
 
 let beacon = PresenceBeacon::new(
     PresenceAddress::new("alice", "doc-42", Some("browser-tab")),
@@ -33,8 +33,8 @@ let beacon = PresenceBeacon::new(
 .with_expiry_policy(ExpiryPolicy::After(60));
 
 let mut server = PresenceServer::<&str, &str, &str, &str, &str>::new();
-let sequence = server.receive(beacon.heartbeat_at(Timestamp::new(100)));
+let outcome = server.receive(beacon.heartbeat_at(Timestamp::new(100)));
 
-assert_eq!(sequence, 1);
+assert_eq!(outcome, PublishOutcome::Recorded(1));
 assert_eq!(server.last_sequence(), 1);
 ```

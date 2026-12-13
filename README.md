@@ -49,7 +49,7 @@ use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
 use ruthere_core::{
     Activity, Availability, PresenceAddress, Timestamp, Visibility,
 };
-use ruthere_store::InMemoryStore;
+use ruthere_store::{InMemoryStore, PublishOutcome};
 
 let beacon = PresenceBeacon::new(
     PresenceAddress::new("alice", "doc-42", Some("browser-tab")),
@@ -60,7 +60,7 @@ let beacon = PresenceBeacon::new(
 
 let mut store = InMemoryStore::<&str, &str, &str, &str, &str>::new();
 
-let sequence = store.publish(
+let outcome = store.publish(
     beacon
         .heartbeat_at(Timestamp::new(100))
         .set_availability(Availability::Available)
@@ -69,7 +69,7 @@ let sequence = store.publish(
 
 let summary = store.subject_summary_in_context(&"alice", &"doc-42");
 
-assert_eq!(sequence, 1);
+assert_eq!(outcome, PublishOutcome::Recorded(1));
 assert!(summary.is_some());
 ```
 

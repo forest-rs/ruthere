@@ -34,7 +34,10 @@ pub enum Never {}
 
 /// Application-defined extension facets stored alongside built-in presence
 /// facets.
-pub trait ExtensionFacet: Clone {
+///
+/// Extension facets implement [`PartialEq`] so stores can distinguish semantic
+/// facet transitions from idempotent liveness refreshes.
+pub trait ExtensionFacet: Clone + PartialEq {
     /// A stable kind identifier used to clear a previously asserted facet.
     type Kind: PresenceKey;
 

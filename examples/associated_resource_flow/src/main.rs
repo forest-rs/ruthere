@@ -101,52 +101,61 @@ fn main() {
     let tracker_bridge = OriginId("find-my-bridge");
     let courier_bridge = OriginId("courier-bridge");
 
-    let laptop_sequence = store.publish(
-        PresenceUpdate::new(
-            laptop,
-            desktop_client,
-            Visibility::Restricted("travel-party"),
-            Timestamp::new(100),
-            ruthere_core::Expiry::At(Timestamp::new(160)),
+    let laptop_sequence = store
+        .publish(
+            PresenceUpdate::new(
+                laptop,
+                desktop_client,
+                Visibility::Restricted("travel-party"),
+                Timestamp::new(100),
+                ruthere_core::Expiry::At(Timestamp::new(160)),
+            )
+            .set_availability(Availability::Available)
+            .set_activity(Activity::Editing)
+            .set_extension(ExampleFacet::Relationship(
+                SubjectResourceRelationship::Owned,
+            ))
+            .set_extension(ExampleFacet::ResourceClass(ResourceClass::Device)),
         )
-        .set_availability(Availability::Available)
-        .set_activity(Activity::Editing)
-        .set_extension(ExampleFacet::Relationship(
-            SubjectResourceRelationship::Owned,
-        ))
-        .set_extension(ExampleFacet::ResourceClass(ResourceClass::Device)),
-    );
+        .sequence()
+        .expect("laptop publish should be recorded");
 
-    let keys_sequence = store.publish(
-        PresenceUpdate::new(
-            keys,
-            tracker_bridge,
-            Visibility::Restricted("travel-party"),
-            Timestamp::new(97),
-            ruthere_core::Expiry::At(Timestamp::new(140)),
+    let keys_sequence = store
+        .publish(
+            PresenceUpdate::new(
+                keys,
+                tracker_bridge,
+                Visibility::Restricted("travel-party"),
+                Timestamp::new(97),
+                ruthere_core::Expiry::At(Timestamp::new(140)),
+            )
+            .set_last_seen(Timestamp::new(97))
+            .set_extension(ExampleFacet::Relationship(
+                SubjectResourceRelationship::Associated,
+            ))
+            .set_extension(ExampleFacet::ResourceClass(ResourceClass::Tracker))
+            .set_extension(ExampleFacet::TrackerLocation("office")),
         )
-        .set_last_seen(Timestamp::new(97))
-        .set_extension(ExampleFacet::Relationship(
-            SubjectResourceRelationship::Associated,
-        ))
-        .set_extension(ExampleFacet::ResourceClass(ResourceClass::Tracker))
-        .set_extension(ExampleFacet::TrackerLocation("office")),
-    );
+        .sequence()
+        .expect("keys publish should be recorded");
 
-    let package_sequence = store.publish(
-        PresenceUpdate::new(
-            package,
-            courier_bridge,
-            Visibility::Public,
-            Timestamp::new(102),
-            ruthere_core::Expiry::At(Timestamp::new(220)),
+    let package_sequence = store
+        .publish(
+            PresenceUpdate::new(
+                package,
+                courier_bridge,
+                Visibility::Public,
+                Timestamp::new(102),
+                ruthere_core::Expiry::At(Timestamp::new(220)),
+            )
+            .set_extension(ExampleFacet::Relationship(
+                SubjectResourceRelationship::External,
+            ))
+            .set_extension(ExampleFacet::ResourceClass(ResourceClass::Shipment))
+            .set_extension(ExampleFacet::DeliveryStatus(DeliveryStatus::OutForDelivery)),
         )
-        .set_extension(ExampleFacet::Relationship(
-            SubjectResourceRelationship::External,
-        ))
-        .set_extension(ExampleFacet::ResourceClass(ResourceClass::Shipment))
-        .set_extension(ExampleFacet::DeliveryStatus(DeliveryStatus::OutForDelivery)),
-    );
+        .sequence()
+        .expect("package publish should be recorded");
 
     let travel_party_view = |visibility: &Visibility<&'static str>| {
         matches!(
