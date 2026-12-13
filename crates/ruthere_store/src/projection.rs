@@ -4,31 +4,101 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use hashbrown::{HashMap, hash_map::Entry};
+use hashbrown::HashMap;
 use ruthere_core::{
-    Activity, Availability, ExtensionFacet, PresenceKey, PresenceSnapshot, Timestamp,
+    Activity, Availability, ExtensionFacet, Never, PresenceKey, PresenceSnapshot, Timestamp,
 };
 
 /// Policy used to project raw resource snapshots into a subject-level summary.
-pub trait SubjectProjectionPolicy {
-    /// Returns a relative dominance rank for an activity value.
+///
+/// Policies receive full [`PresenceSnapshot`] values so callers can weigh
+/// built-in facets, application-defined [`ExtensionFacet`] values, asserting
+/// origins, resource identities, and recency together.
+///
+/// When a comparator returns [`Ordering::Equal`], [`crate::InMemoryStore`]
+/// breaks ties deterministically by each entry's last recorded semantic
+/// sequence (which does not advance on coalesced [`crate::PublishOutcome::Refreshed`]
+/// heartbeats). Because store-local sequencing is intentionally kept out of
+/// `ruthere_core::PresenceSnapshot`, the store is authoritative for projections
+/// whose policies rely on that tie-breaker. Callers that need independent
+/// client-side reconstruction from plain snapshots alone should supply a custom
+/// policy defining a total order over [`PresenceSnapshot`] fields.
+pub trait SubjectProjectionPolicy<S, C, R, I, V, E = Never>
+where
+    E: ExtensionFacet,
+{
+    /// Compares two snapshots for headline dominance within one subject and
+    /// context.
+    ///
+    /// Returning [`Ordering::Greater`] indicates that `left` should dominate
+    /// `right`.
     #[must_use]
-    fn activity_rank(&self, value: Option<Activity>) -> u8;
+    fn compare_dominance(
+        &self,
+        left: &PresenceSnapshot<S, C, R, I, V, E>,
+        right: &PresenceSnapshot<S, C, R, I, V, E>,
+    ) -> Ordering;
 
-    /// Returns a relative dominance rank for an availability value.
+    /// Compares two snapshots when picking a fallback [`Availability`] if the
+    /// dominant snapshot does not assert one.
+    ///
+    /// Defaults to [`Self::compare_dominance`].
     #[must_use]
-    fn availability_rank(&self, value: Option<Availability>) -> u8;
+    fn compare_availability(
+        &self,
+        left: &PresenceSnapshot<S, C, R, I, V, E>,
+        right: &PresenceSnapshot<S, C, R, I, V, E>,
+    ) -> Ordering {
+        self.compare_dominance(left, right)
+    }
+
+    /// Compares two snapshots when picking a fallback [`Activity`] if the
+    /// dominant snapshot does not assert one.
+    ///
+    /// Defaults to [`Self::compare_dominance`].
+    #[must_use]
+    fn compare_activity(
+        &self,
+        left: &PresenceSnapshot<S, C, R, I, V, E>,
+        right: &PresenceSnapshot<S, C, R, I, V, E>,
+    ) -> Ordering {
+        self.compare_dominance(left, right)
+    }
 }
 
 /// Default subject-level projection policy for common presence UIs.
 ///
-/// The default policy prefers active work over passive observation, and prefers
-/// more specific availability over weaker signals.
+/// The default policy prefers active work over passive observation and prefers
+/// more specific availability over weaker signals. Ties in built-in ranks
+/// return [`Ordering::Equal`] so the store breaks ties by each entry's last
+/// recorded semantic sequence rather than liveness timestamps.
+///
+/// # Projection Freshness & Authority Contract
+///
+/// Because `DefaultSubjectProjectionPolicy` does not depend on liveness-only
+/// fields (`observed_at` or `last_seen`), the projected headline
+/// (`dominant_resource`, `dominant_origin`, `availability`, `activity`) stays
+/// invariant across coalesced [`crate::PublishOutcome::Refreshed`] heartbeats,
+/// including when entries tie on [`Activity::Custom`] or identical built-in
+/// ranks. Incremental watchers that rebuild summaries only on recorded store
+/// changes will therefore never miss a default headline change.
+///
+/// Because ties are broken by private store-local recorded sequences that are
+/// not carried on [`PresenceSnapshot`], consumers that need matching default
+/// projections must query projected summaries from the authoritative
+/// [`crate::InMemoryStore`] rather than independently projecting plain
+/// snapshots.
+///
+/// Custom policies can compose with [`Self::activity_rank`] and
+/// [`Self::availability_rank`] when layering domain-specific extension facets
+/// or origin authority rules on top of the built-in ordering.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultSubjectProjectionPolicy;
 
-impl SubjectProjectionPolicy for DefaultSubjectProjectionPolicy {
-    fn activity_rank(&self, value: Option<Activity>) -> u8 {
+impl DefaultSubjectProjectionPolicy {
+    /// Returns the default relative dominance rank for a built-in [`Activity`].
+    #[must_use]
+    pub const fn activity_rank(value: Option<Activity>) -> u8 {
         match value {
             Some(Activity::Editing) => 7,
             Some(Activity::Presenting) => 6,
@@ -41,7 +111,10 @@ impl SubjectProjectionPolicy for DefaultSubjectProjectionPolicy {
         }
     }
 
-    fn availability_rank(&self, value: Option<Availability>) -> u8 {
+    /// Returns the default relative dominance rank for a built-in
+    /// [`Availability`].
+    #[must_use]
+    pub const fn availability_rank(value: Option<Availability>) -> u8 {
         match value {
             Some(Availability::Busy) => 5,
             Some(Availability::Available) => 4,
@@ -53,10 +126,50 @@ impl SubjectProjectionPolicy for DefaultSubjectProjectionPolicy {
     }
 }
 
+impl<S, C, R, I, V, E> SubjectProjectionPolicy<S, C, R, I, V, E> for DefaultSubjectProjectionPolicy
+where
+    E: ExtensionFacet,
+{
+    fn compare_dominance(
+        &self,
+        left: &PresenceSnapshot<S, C, R, I, V, E>,
+        right: &PresenceSnapshot<S, C, R, I, V, E>,
+    ) -> Ordering {
+        Self::activity_rank(left.activity())
+            .cmp(&Self::activity_rank(right.activity()))
+            .then_with(|| {
+                Self::availability_rank(left.availability())
+                    .cmp(&Self::availability_rank(right.availability()))
+            })
+    }
+
+    fn compare_availability(
+        &self,
+        left: &PresenceSnapshot<S, C, R, I, V, E>,
+        right: &PresenceSnapshot<S, C, R, I, V, E>,
+    ) -> Ordering {
+        Self::availability_rank(left.availability())
+            .cmp(&Self::availability_rank(right.availability()))
+    }
+
+    fn compare_activity(
+        &self,
+        left: &PresenceSnapshot<S, C, R, I, V, E>,
+        right: &PresenceSnapshot<S, C, R, I, V, E>,
+    ) -> Ordering {
+        Self::activity_rank(left.activity()).cmp(&Self::activity_rank(right.activity()))
+    }
+}
+
 /// A projected subject-level view for one context.
 ///
 /// This keeps the calm headline fields most callers want while preserving the
 /// underlying resource snapshots for detailed inspection or UI drill-down.
+///
+/// Under [`DefaultSubjectProjectionPolicy`], the headline fields
+/// (`dominant_resource`, `dominant_origin`, `availability`, `activity`) only
+/// change on recorded store mutations; `observed_at` and `last_seen` reflect
+/// the latest liveness timestamps across contributing resources when queried.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectPresenceSummary<S, C, R, I, V, E>
 where
@@ -84,13 +197,22 @@ where
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct SequencedSnapshot<S, C, R, I, V, E>
+where
+    E: ExtensionFacet,
+{
+    pub(crate) recorded_sequence: u64,
+    pub(crate) snapshot: PresenceSnapshot<S, C, R, I, V, E>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct SubjectProjectionAccumulator<S, C, R, I, V, E>
 where
     E: ExtensionFacet,
 {
     pub(crate) subject: S,
     pub(crate) context: C,
-    pub(crate) resources: Vec<PresenceSnapshot<S, C, R, I, V, E>>,
+    pub(crate) entries: Vec<SequencedSnapshot<S, C, R, I, V, E>>,
 }
 
 impl<S, C, R, I, V, E> SubjectProjectionAccumulator<S, C, R, I, V, E>
@@ -99,40 +221,42 @@ where
     C: PresenceKey,
     E: ExtensionFacet,
 {
-    pub(crate) fn new(snapshot: PresenceSnapshot<S, C, R, I, V, E>) -> Self {
+    pub(crate) fn new(entry: SequencedSnapshot<S, C, R, I, V, E>) -> Self {
         Self {
-            subject: snapshot.address.subject.clone(),
-            context: snapshot.address.context.clone(),
-            resources: Vec::from([snapshot]),
+            subject: entry.snapshot.address.subject.clone(),
+            context: entry.snapshot.address.context.clone(),
+            entries: Vec::from([entry]),
         }
     }
 
-    pub(crate) fn push(&mut self, snapshot: PresenceSnapshot<S, C, R, I, V, E>) {
-        self.resources.push(snapshot);
+    pub(crate) fn push(&mut self, entry: SequencedSnapshot<S, C, R, I, V, E>) {
+        self.entries.push(entry);
     }
 }
 
 pub(crate) fn group_snapshots_by_subject<S, C, R, I, V, E>(
-    snapshots: Vec<PresenceSnapshot<S, C, R, I, V, E>>,
+    snapshots: Vec<SequencedSnapshot<S, C, R, I, V, E>>,
 ) -> Vec<SubjectProjectionAccumulator<S, C, R, I, V, E>>
 where
     S: PresenceKey,
     C: PresenceKey,
     E: ExtensionFacet,
 {
-    let mut groups: HashMap<S, SubjectProjectionAccumulator<S, C, R, I, V, E>> = HashMap::new();
+    let mut index_by_subject: HashMap<S, usize> = HashMap::new();
+    let mut groups: Vec<SubjectProjectionAccumulator<S, C, R, I, V, E>> = Vec::new();
 
-    for snapshot in snapshots {
-        let subject = snapshot.address.subject.clone();
-        match groups.entry(subject) {
-            Entry::Occupied(entry) => entry.into_mut().push(snapshot),
-            Entry::Vacant(entry) => {
-                entry.insert(SubjectProjectionAccumulator::new(snapshot));
-            }
+    for entry in snapshots {
+        let subject = entry.snapshot.address.subject.clone();
+        if let Some(&index) = index_by_subject.get(&subject) {
+            groups[index].push(entry);
+        } else {
+            let index = groups.len();
+            index_by_subject.insert(subject, index);
+            groups.push(SubjectProjectionAccumulator::new(entry));
         }
     }
 
-    groups.into_values().collect()
+    groups
 }
 
 pub(crate) fn summarize_subject<S, C, R, I, V, E, P>(
@@ -145,92 +269,72 @@ where
     R: PresenceKey,
     I: PresenceKey,
     E: ExtensionFacet,
-    P: SubjectProjectionPolicy,
+    P: SubjectProjectionPolicy<S, C, R, I, V, E>,
 {
-    let dominant = accumulator
-        .resources
+    let dominant = &accumulator
+        .entries
         .iter()
-        .max_by(|left, right| compare_snapshot_dominance(policy, left, right))
-        .expect("subject projection requires at least one snapshot");
+        .max_by(|left, right| {
+            policy
+                .compare_dominance(&left.snapshot, &right.snapshot)
+                .then_with(|| left.recorded_sequence.cmp(&right.recorded_sequence))
+        })
+        .expect("subject projection requires at least one snapshot")
+        .snapshot;
     let observed_at = accumulator
-        .resources
+        .entries
         .iter()
-        .map(|snapshot| snapshot.observed_at)
+        .map(|entry| entry.snapshot.observed_at)
         .max()
         .expect("subject projection requires at least one snapshot");
 
     let last_seen = accumulator
-        .resources
+        .entries
         .iter()
-        .filter_map(PresenceSnapshot::last_seen)
+        .filter_map(|entry| entry.snapshot.last_seen())
         .max();
+
+    let dominant_resource = dominant.address.resource.clone();
+    let dominant_origin = dominant.origin.clone();
+    let availability = dominant.availability().or_else(|| {
+        accumulator
+            .entries
+            .iter()
+            .filter(|entry| entry.snapshot.availability().is_some())
+            .max_by(|left, right| {
+                policy
+                    .compare_availability(&left.snapshot, &right.snapshot)
+                    .then_with(|| left.recorded_sequence.cmp(&right.recorded_sequence))
+            })
+            .and_then(|entry| entry.snapshot.availability())
+    });
+    let activity = dominant.activity().or_else(|| {
+        accumulator
+            .entries
+            .iter()
+            .filter(|entry| entry.snapshot.activity().is_some())
+            .max_by(|left, right| {
+                policy
+                    .compare_activity(&left.snapshot, &right.snapshot)
+                    .then_with(|| left.recorded_sequence.cmp(&right.recorded_sequence))
+            })
+            .and_then(|entry| entry.snapshot.activity())
+    });
+    let resources = accumulator
+        .entries
+        .into_iter()
+        .map(|entry| entry.snapshot)
+        .collect();
 
     SubjectPresenceSummary {
         subject: accumulator.subject,
         context: accumulator.context,
-        dominant_resource: dominant.address.resource.clone(),
-        dominant_origin: dominant.origin.clone(),
+        dominant_resource,
+        dominant_origin,
         observed_at,
-        availability: dominant.availability().or_else(|| {
-            accumulator
-                .resources
-                .iter()
-                .max_by(|left, right| compare_availability(policy, left, right))
-                .and_then(PresenceSnapshot::availability)
-        }),
-        activity: dominant.activity().or_else(|| {
-            accumulator
-                .resources
-                .iter()
-                .max_by(|left, right| compare_activity(policy, left, right))
-                .and_then(PresenceSnapshot::activity)
-        }),
+        availability,
+        activity,
         last_seen,
-        resources: accumulator.resources,
+        resources,
     }
-}
-
-fn compare_snapshot_dominance<S, C, R, I, V, E, P>(
-    policy: &P,
-    left: &PresenceSnapshot<S, C, R, I, V, E>,
-    right: &PresenceSnapshot<S, C, R, I, V, E>,
-) -> Ordering
-where
-    E: ExtensionFacet,
-    P: SubjectProjectionPolicy,
-{
-    compare_activity(policy, left, right)
-        .then_with(|| compare_availability(policy, left, right))
-        .then_with(|| left.observed_at.cmp(&right.observed_at))
-        .then_with(|| left.last_seen().cmp(&right.last_seen()))
-}
-
-fn compare_activity<S, C, R, I, V, E, P>(
-    policy: &P,
-    left: &PresenceSnapshot<S, C, R, I, V, E>,
-    right: &PresenceSnapshot<S, C, R, I, V, E>,
-) -> Ordering
-where
-    E: ExtensionFacet,
-    P: SubjectProjectionPolicy,
-{
-    policy
-        .activity_rank(left.activity())
-        .cmp(&policy.activity_rank(right.activity()))
-        .then_with(|| left.observed_at.cmp(&right.observed_at))
-}
-
-fn compare_availability<S, C, R, I, V, E, P>(
-    policy: &P,
-    left: &PresenceSnapshot<S, C, R, I, V, E>,
-    right: &PresenceSnapshot<S, C, R, I, V, E>,
-) -> Ordering
-where
-    E: ExtensionFacet,
-    P: SubjectProjectionPolicy,
-{
-    policy
-        .availability_rank(left.availability())
-        .cmp(&policy.availability_rank(right.availability()))
-        .then_with(|| left.observed_at.cmp(&right.observed_at))
 }

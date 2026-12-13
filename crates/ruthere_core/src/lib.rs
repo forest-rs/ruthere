@@ -494,6 +494,15 @@ where
             PresenceFacet::Builtin(..) | PresenceFacet::Extension(..) => None,
         })
     }
+
+    /// Returns an iterator over all materialized application-defined extension
+    /// facets on this snapshot.
+    pub fn extension_facets(&self) -> impl Iterator<Item = &E> {
+        self.facets.iter().filter_map(|facet| match facet {
+            PresenceFacet::Extension(value) => Some(value),
+            PresenceFacet::Builtin(..) => None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -575,6 +584,10 @@ mod tests {
         assert_eq!(snapshot.availability(), Some(Availability::Available));
         assert_eq!(snapshot.activity(), Some(Activity::Observing));
         assert_eq!(snapshot.last_seen(), Some(Timestamp::new(11)));
+        assert_eq!(
+            snapshot.extension_facets().collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![&DemoFacet::Focus(5)]
+        );
     }
 
     #[test]
