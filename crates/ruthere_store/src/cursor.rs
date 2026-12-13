@@ -3,7 +3,7 @@
 
 use ruthere_core::{ExtensionFacet, PresenceKey};
 
-use crate::{InMemoryStore, RetainedChanges, RetainedStatus, VisibilityPolicy};
+use crate::{InMemoryStore, RetainedChanges, RetainedStatus, VisibilityPolicy, WatchScope};
 
 /// A local watcher cursor over retained store changes.
 ///
@@ -11,10 +11,10 @@ use crate::{InMemoryStore, RetainedChanges, RetainedStatus, VisibilityPolicy};
 /// identity, filtering policy, push delivery, or async behavior.
 ///
 /// A cursor tracks progress for one logical observer view (a fixed visibility
-/// policy). Because successful filtered polls advance the cursor past excluded
-/// changes, granting broader visibility permissions requires rebuilding
-/// baseline state from current materialized snapshots before continuing
-/// incremental polling.
+/// policy and watch scope). Because successful filtered polls advance the
+/// cursor past excluded changes, widening the watch scope or granting broader
+/// visibility permissions requires rebuilding baseline state from current
+/// materialized snapshots before continuing incremental polling.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WatcherCursor {
     sequence: u64,
@@ -122,6 +122,99 @@ impl WatcherCursor {
         P: VisibilityPolicy<S, C, R, I, V>,
     {
         let changes = store.changes_since_visible(self.sequence, visibility)?;
+        self.sequence = self.sequence.max(store.last_sequence());
+        Ok(changes)
+    }
+
+    /// Returns the retained-log status for changes matching `scope` at this
+    /// cursor.
+    #[must_use]
+    pub fn status_scoped<S, C, R, I, V, E>(
+        self,
+        store: &InMemoryStore<S, C, R, I, V, E>,
+        scope: &WatchScope<S, C>,
+    ) -> RetainedStatus
+    where
+        S: PresenceKey,
+        C: PresenceKey,
+        R: PresenceKey,
+        I: PresenceKey,
+        V: Clone + PartialEq,
+        E: ExtensionFacet,
+    {
+        store.change_status_since_scoped(self.sequence, scope)
+    }
+
+    /// Returns the retained-log status for visible changes matching `scope` at
+    /// this cursor.
+    #[must_use]
+    pub fn status_visible_scoped<S, C, R, I, V, E, P>(
+        self,
+        store: &InMemoryStore<S, C, R, I, V, E>,
+        scope: &WatchScope<S, C>,
+        visibility: &P,
+    ) -> RetainedStatus
+    where
+        S: PresenceKey,
+        C: PresenceKey,
+        R: PresenceKey,
+        I: PresenceKey,
+        V: Clone + PartialEq,
+        E: ExtensionFacet,
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        store.visible_change_status_since_scoped(self.sequence, scope, visibility)
+    }
+
+    /// Drains retained changes beyond the cursor that match `scope` and
+    /// advances the cursor to the store's current sequence tail, or returns a
+    /// retained-gap error without advancing the cursor.
+    ///
+    /// Because out-of-scope changes are skipped, widening `scope` requires
+    /// rebuilding baseline state from materialized reads before continuing
+    /// incremental polling.
+    pub fn poll_scoped<S, C, R, I, V, E>(
+        &mut self,
+        store: &InMemoryStore<S, C, R, I, V, E>,
+        scope: &WatchScope<S, C>,
+    ) -> RetainedChanges<S, C, R, I, V, E>
+    where
+        S: PresenceKey,
+        C: PresenceKey,
+        R: PresenceKey,
+        I: PresenceKey,
+        V: Clone + PartialEq,
+        E: ExtensionFacet,
+    {
+        let changes = store.changes_since_scoped(self.sequence, scope)?;
+        self.sequence = self.sequence.max(store.last_sequence());
+        Ok(changes)
+    }
+
+    /// Drains retained visible changes beyond the cursor that match `scope` and
+    /// advances the cursor to the store's current sequence tail, or returns a
+    /// retained-gap error without advancing the cursor.
+    ///
+    /// Because out-of-scope and non-visible changes are skipped, widening
+    /// `scope` or granting broader visibility permissions requires rebuilding
+    /// baseline state from materialized reads before continuing incremental
+    /// polling.
+    pub fn poll_visible_scoped<S, C, R, I, V, E, P>(
+        &mut self,
+        store: &InMemoryStore<S, C, R, I, V, E>,
+        scope: &WatchScope<S, C>,
+        visibility: &P,
+    ) -> RetainedChanges<S, C, R, I, V, E>
+    where
+        S: PresenceKey,
+        C: PresenceKey,
+        R: PresenceKey,
+        I: PresenceKey,
+        V: Clone + PartialEq,
+        E: ExtensionFacet,
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        let changes = store.changes_since_visible_scoped(self.sequence, scope, visibility)?;
         self.sequence = self.sequence.max(store.last_sequence());
         Ok(changes)
     }

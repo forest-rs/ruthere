@@ -259,6 +259,31 @@ where
     groups
 }
 
+pub(crate) fn group_snapshots_by_context<S, C, R, I, V, E>(
+    snapshots: Vec<SequencedSnapshot<S, C, R, I, V, E>>,
+) -> Vec<SubjectProjectionAccumulator<S, C, R, I, V, E>>
+where
+    S: PresenceKey,
+    C: PresenceKey,
+    E: ExtensionFacet,
+{
+    let mut index_by_context: HashMap<C, usize> = HashMap::new();
+    let mut groups: Vec<SubjectProjectionAccumulator<S, C, R, I, V, E>> = Vec::new();
+
+    for entry in snapshots {
+        let context = entry.snapshot.address.context.clone();
+        if let Some(&index) = index_by_context.get(&context) {
+            groups[index].push(entry);
+        } else {
+            let index = groups.len();
+            index_by_context.insert(context, index);
+            groups.push(SubjectProjectionAccumulator::new(entry));
+        }
+    }
+
+    groups
+}
+
 pub(crate) fn summarize_subject<S, C, R, I, V, E, P>(
     accumulator: SubjectProjectionAccumulator<S, C, R, I, V, E>,
     policy: &P,
