@@ -7,7 +7,7 @@ use ruthere_core::{ExtensionFacet, Never, PresenceUpdate, Timestamp};
 
 use crate::{
     PresenceEntryKey, PublishOutcome, RetainedChanges, RetainedStatus, VisibilityPolicy,
-    WatcherCursor,
+    WatchScope, WatcherCursor,
 };
 
 /// Write-side ingest and lifecycle contract for a presence server.
@@ -80,6 +80,53 @@ where
     fn poll_visible<P>(
         &self,
         cursor: &mut WatcherCursor,
+        visibility: &P,
+    ) -> RetainedChanges<S, C, R, I, V, E>
+    where
+        P: VisibilityPolicy<S, C, R, I, V>;
+
+    /// Returns the retained-log status for changes matching `scope` at one
+    /// watcher cursor.
+    fn pending_status_scoped(
+        &self,
+        cursor: WatcherCursor,
+        scope: &WatchScope<S, C>,
+    ) -> RetainedStatus;
+
+    /// Returns the retained-log status for visible changes matching `scope` at
+    /// one watcher cursor.
+    fn pending_status_visible_scoped<P>(
+        &self,
+        cursor: WatcherCursor,
+        scope: &WatchScope<S, C>,
+        visibility: &P,
+    ) -> RetainedStatus
+    where
+        P: VisibilityPolicy<S, C, R, I, V>;
+
+    /// Drains retained changes matching `scope` beyond the cursor and advances
+    /// it to the server's current sequence tail, or returns a retained-gap
+    /// error.
+    ///
+    /// A cursor tracks one logical watch scope; widening `scope` requires
+    /// rebuilding baseline state before continuing incremental polling.
+    fn poll_scoped(
+        &self,
+        cursor: &mut WatcherCursor,
+        scope: &WatchScope<S, C>,
+    ) -> RetainedChanges<S, C, R, I, V, E>;
+
+    /// Drains retained visible changes matching `scope` beyond the cursor and
+    /// advances it to the server's current sequence tail, or returns a
+    /// retained-gap error.
+    ///
+    /// A cursor tracks one logical scope and visibility view; widening `scope`
+    /// or visibility permissions requires rebuilding baseline state before
+    /// continuing incremental polling.
+    fn poll_visible_scoped<P>(
+        &self,
+        cursor: &mut WatcherCursor,
+        scope: &WatchScope<S, C>,
         visibility: &P,
     ) -> RetainedChanges<S, C, R, I, V, E>
     where

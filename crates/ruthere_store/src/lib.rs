@@ -13,12 +13,16 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
+use alloc::{
+    collections::{BTreeSet, VecDeque},
+    vec::Vec,
+};
 use hashbrown::{HashMap, HashSet, hash_map::Entry};
 mod change;
 mod cursor;
 mod projection;
 mod retained;
+mod scope;
 mod visibility;
 
 pub use change::{StoreChange, StoreChangeKind, StoreExpired, StoreHidden, StoreRetracted};
@@ -26,12 +30,15 @@ pub use cursor::WatcherCursor;
 pub use projection::{
     DefaultSubjectProjectionPolicy, SubjectPresenceSummary, SubjectProjectionPolicy,
 };
-use projection::{SequencedSnapshot, group_snapshots_by_subject, summarize_subject};
+use projection::{
+    SequencedSnapshot, group_snapshots_by_context, group_snapshots_by_subject, summarize_subject,
+};
 pub use retained::{RetainedGap, RetainedResult, RetainedStatus};
 use ruthere_core::{
     BuiltinFacet, Expiry, ExtensionFacet, FacetChange, Never, PresenceAddress, PresenceFacet,
     PresenceFacetKind, PresenceKey, PresenceSnapshot, PresenceUpdate, Timestamp, Visibility,
 };
+pub use scope::WatchScope;
 pub use visibility::{
     LabelVisibilityPolicy, VisibilityContext, VisibilityPolicy, by_visibility_label,
 };
@@ -315,7 +322,21 @@ where
     visibility_transition: Option<VisibilityTransition<S, C, R, I, V, E>>,
 }
 
+#[derive(Clone, Debug)]
+struct StoredEntry<S, C, R, I, V, E>
+where
+    E: ExtensionFacet,
+{
+    key: PresenceEntryKey<S, C, R, I>,
+    state: SnapshotState<V, E>,
+}
+
 /// An in-memory store for presence updates and snapshots.
+///
+/// Entries are indexed internally by key, context, subject, address, and expiry
+/// deadline so common lookups and expiry passes avoid full-store scans while
+/// keeping read and expiry order deterministic. Empty index buckets are pruned
+/// when entries are removed.
 #[derive(Clone, Debug)]
 pub struct InMemoryStore<S, C, R, I, V, E = Never>
 where
@@ -327,9 +348,15 @@ where
     E: ExtensionFacet,
 {
     next_sequence: u64,
+    next_entry_id: u64,
     retained_floor_sequence: u64,
-    changes: Vec<RetainedChange<S, C, R, I, V, E>>,
-    entries: HashMap<PresenceEntryKey<S, C, R, I>, SnapshotState<V, E>>,
+    changes: VecDeque<RetainedChange<S, C, R, I, V, E>>,
+    entries: HashMap<u64, StoredEntry<S, C, R, I, V, E>>,
+    key_to_id: HashMap<PresenceEntryKey<S, C, R, I>, u64>,
+    by_context: HashMap<C, BTreeSet<u64>>,
+    by_subject: HashMap<S, BTreeSet<u64>>,
+    by_address: HashMap<PresenceAddress<S, C, R>, BTreeSet<u64>>,
+    by_expiry: BTreeSet<(Timestamp, u64)>,
 }
 
 impl<S, C, R, I, V, E> Default for InMemoryStore<S, C, R, I, V, E>
@@ -344,9 +371,15 @@ where
     fn default() -> Self {
         Self {
             next_sequence: 0,
+            next_entry_id: 0,
             retained_floor_sequence: 0,
-            changes: Vec::new(),
+            changes: VecDeque::new(),
             entries: HashMap::new(),
+            key_to_id: HashMap::new(),
+            by_context: HashMap::new(),
+            by_subject: HashMap::new(),
+            by_address: HashMap::new(),
+            by_expiry: BTreeSet::new(),
         }
     }
 }
@@ -391,6 +424,16 @@ where
         self.retained_floor_sequence
     }
 
+    /// Returns the earliest finite expiry deadline among currently stored
+    /// entries, if any.
+    ///
+    /// Event loops and schedulers can use this to schedule the next
+    /// [`Self::expire`] pass without polling blindly.
+    #[must_use]
+    pub fn next_expiry(&self) -> Option<Timestamp> {
+        self.by_expiry.first().map(|(deadline, _)| *deadline)
+    }
+
     /// Compacts retained changes with `sequence <= through` and returns how
     /// many retained changes were removed.
     pub fn compact_changes_through(&mut self, through: u64) -> usize {
@@ -401,9 +444,7 @@ where
 
         let removed = self
             .changes
-            .iter()
-            .take_while(|entry| entry.change.sequence <= compacted_through)
-            .count();
+            .partition_point(|entry| entry.change.sequence <= compacted_through);
         self.changes.drain(0..removed);
         self.retained_floor_sequence = compacted_through;
 
@@ -416,18 +457,55 @@ where
         self.retained_status_for(sequence, self.last_sequence() > sequence)
     }
 
+    /// Returns the retained-log status for changes matching `scope` with
+    /// `sequence > since`.
+    #[must_use]
+    pub fn change_status_since_scoped(
+        &self,
+        sequence: u64,
+        scope: &WatchScope<S, C>,
+    ) -> RetainedStatus {
+        if sequence < self.retained_floor_sequence {
+            return self.retained_status_for(sequence, false);
+        }
+        let start = self.first_change_index_after(sequence);
+        let has_pending = self
+            .changes
+            .range(start..)
+            .any(|entry| scope.matches(change_address(&entry.change.kind)));
+        self.retained_status_for(sequence, has_pending)
+    }
+
     /// Returns the retained-log status for visible `changes_since(sequence)`.
     #[must_use]
     pub fn visible_change_status_since<P>(&self, sequence: u64, visibility: &P) -> RetainedStatus
     where
         P: VisibilityPolicy<S, C, R, I, V>,
     {
-        self.retained_status_for(
-            sequence,
-            self.changes.iter().any(|entry| {
-                entry.change.sequence > sequence && change_is_visible(entry, visibility)
-            }),
-        )
+        self.visible_change_status_since_scoped(sequence, &WatchScope::All, visibility)
+    }
+
+    /// Returns the retained-log status for visible changes matching `scope`
+    /// with `sequence > since`.
+    #[must_use]
+    pub fn visible_change_status_since_scoped<P>(
+        &self,
+        sequence: u64,
+        scope: &WatchScope<S, C>,
+        visibility: &P,
+    ) -> RetainedStatus
+    where
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        if sequence < self.retained_floor_sequence {
+            return self.retained_status_for(sequence, false);
+        }
+        let start = self.first_change_index_after(sequence);
+        let has_pending = self.changes.range(start..).any(|entry| {
+            scope.matches(change_address(&entry.change.kind))
+                && change_is_visible(entry, visibility)
+        });
+        self.retained_status_for(sequence, has_pending)
     }
 
     /// Returns all retained store changes with `sequence > since`, or a
@@ -435,12 +513,26 @@ where
     ///
     /// Change order matches store sequence order.
     pub fn changes_since(&self, since: u64) -> RetainedChanges<S, C, R, I, V, E> {
+        self.changes_since_scoped(since, &WatchScope::All)
+    }
+
+    /// Returns all retained store changes matching `scope` with
+    /// `sequence > since`, or a retained-gap error when the requested range has
+    /// been compacted away.
+    ///
+    /// Change order matches store sequence order.
+    pub fn changes_since_scoped(
+        &self,
+        since: u64,
+        scope: &WatchScope<S, C>,
+    ) -> RetainedChanges<S, C, R, I, V, E> {
         self.ensure_retained_since(since)?;
+        let start = self.first_change_index_after(since);
 
         Ok(self
             .changes
-            .iter()
-            .filter(|entry| entry.change.sequence > since)
+            .range(start..)
+            .filter(|entry| scope.matches(change_address(&entry.change.kind)))
             .map(|entry| entry.change.clone())
             .collect())
     }
@@ -469,12 +561,31 @@ where
     where
         P: VisibilityPolicy<S, C, R, I, V>,
     {
+        self.changes_since_visible_scoped(since, &WatchScope::All, visibility)
+    }
+
+    /// Returns all retained store changes matching `scope` with
+    /// `sequence > since` that are observable under the supplied visibility
+    /// policy, or a retained-gap error when the requested range has been
+    /// compacted away.
+    ///
+    /// Change order matches store sequence order.
+    pub fn changes_since_visible_scoped<P>(
+        &self,
+        since: u64,
+        scope: &WatchScope<S, C>,
+        visibility: &P,
+    ) -> RetainedChanges<S, C, R, I, V, E>
+    where
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
         self.ensure_retained_since(since)?;
+        let start = self.first_change_index_after(since);
 
         Ok(self
             .changes
-            .iter()
-            .filter(|entry| entry.change.sequence > since)
+            .range(start..)
+            .filter(|entry| scope.matches(change_address(&entry.change.kind)))
             .filter_map(|entry| visible_change_for(entry, visibility))
             .collect())
     }
@@ -508,84 +619,102 @@ where
     /// delayed publish arriving after removal is treated as a fresh entry.
     pub fn publish(&mut self, mut update: PresenceUpdate<S, C, R, I, V, E>) -> PublishOutcome {
         let key = PresenceEntryKey::new(update.address.clone(), update.origin.clone());
-        match self.entries.entry(key) {
-            Entry::Occupied(mut entry) => {
-                if update.observed_at < entry.get().observed_at {
-                    return PublishOutcome::IgnoredStale;
-                }
-
-                let semantic_changed = entry
-                    .get()
-                    .is_semantic_update(&update.visibility, &update.changes);
-                if semantic_changed {
-                    update.address = entry.key().address.clone();
-                    update.origin = entry.key().origin.clone();
-                    let previous_visibility = if entry.get().visibility != update.visibility {
-                        Some(entry.get().visibility.clone())
+        if let Some(&entry_id) = self.key_to_id.get(&key) {
+            let (is_stale, semantic_changed, previous_visibility, old_expiry) = {
+                let stored = self
+                    .entries
+                    .get(&entry_id)
+                    .expect("indexed entry id should exist in entries");
+                let state = &stored.state;
+                if update.observed_at < state.observed_at {
+                    (true, false, None, state.expiry)
+                } else {
+                    let semantic = state.is_semantic_update(&update.visibility, &update.changes);
+                    let prev_vis = if semantic && state.visibility != update.visibility {
+                        Some(state.visibility.clone())
                     } else {
-                        update.visibility = entry.get().visibility.clone();
+                        if semantic {
+                            update.visibility = state.visibility.clone();
+                        }
                         None
                     };
-                    let sequence = self.next_sequence.saturating_add(1);
-                    let recorded_update = update.clone();
-                    let mut next_state = entry.get().clone();
-                    next_state.apply_update(
-                        update.visibility,
-                        update.observed_at,
-                        update.expiry,
-                        sequence,
-                        update.changes,
-                    );
-                    let visibility_transition = previous_visibility.map(|prev| {
-                        let materialized_snapshot = materialize_snapshot(entry.key(), &next_state);
-                        VisibilityTransition {
-                            previous_visibility: prev,
-                            materialized_snapshot,
-                        }
-                    });
-                    let retained_change = RetainedChange {
-                        change: StoreChange {
-                            sequence,
-                            kind: StoreChangeKind::Published(recorded_update),
-                        },
-                        visibility_transition,
-                    };
-
-                    *entry.get_mut() = next_state;
-                    self.next_sequence = sequence;
-                    self.changes.push(retained_change);
-                    PublishOutcome::Recorded(sequence)
-                } else {
-                    entry.get_mut().apply_refresh(
-                        update.observed_at,
-                        update.expiry,
-                        update.changes,
-                    );
-                    PublishOutcome::Refreshed
+                    (false, semantic, prev_vis, state.expiry)
                 }
+            };
+
+            if is_stale {
+                return PublishOutcome::IgnoredStale;
             }
-            Entry::Vacant(entry) => {
+
+            let new_expiry = update.expiry;
+
+            if semantic_changed {
+                let stored = self
+                    .entries
+                    .get(&entry_id)
+                    .expect("indexed entry id should exist in entries");
+                update.address = stored.key.address.clone();
+                update.origin = stored.key.origin.clone();
                 let sequence = self.next_sequence.saturating_add(1);
-                let retained_change = RetainedChange {
-                    change: StoreChange {
-                        sequence,
-                        kind: StoreChangeKind::Published(update.clone()),
-                    },
-                    visibility_transition: None,
-                };
-                let mut state = SnapshotState::new(
+                let recorded_update = update.clone();
+                let mut next_state = stored.state.clone();
+                next_state.apply_update(
                     update.visibility,
                     update.observed_at,
                     update.expiry,
                     sequence,
+                    update.changes,
                 );
-                state.apply_changes(update.changes);
+                let visibility_transition = previous_visibility.map(|prev| VisibilityTransition {
+                    previous_visibility: prev,
+                    materialized_snapshot: materialize_snapshot(&stored.key, &next_state),
+                });
+                let retained_change = RetainedChange {
+                    change: StoreChange {
+                        sequence,
+                        kind: StoreChangeKind::Published(recorded_update),
+                    },
+                    visibility_transition,
+                };
 
-                entry.insert(state);
+                self.entries
+                    .get_mut(&entry_id)
+                    .expect("indexed entry id should exist in entries")
+                    .state = next_state;
+                self.update_expiry_index(entry_id, old_expiry, new_expiry);
                 self.next_sequence = sequence;
-                self.changes.push(retained_change);
+                self.changes.push_back(retained_change);
                 PublishOutcome::Recorded(sequence)
+            } else {
+                self.entries
+                    .get_mut(&entry_id)
+                    .expect("indexed entry id should exist in entries")
+                    .state
+                    .apply_refresh(update.observed_at, update.expiry, update.changes);
+                self.update_expiry_index(entry_id, old_expiry, new_expiry);
+                PublishOutcome::Refreshed
             }
+        } else {
+            let sequence = self.next_sequence.saturating_add(1);
+            let retained_change = RetainedChange {
+                change: StoreChange {
+                    sequence,
+                    kind: StoreChangeKind::Published(update.clone()),
+                },
+                visibility_transition: None,
+            };
+            let mut state = SnapshotState::new(
+                update.visibility,
+                update.observed_at,
+                update.expiry,
+                sequence,
+            );
+            state.apply_changes(update.changes);
+
+            self.insert_entry(key, state);
+            self.next_sequence = sequence;
+            self.changes.push_back(retained_change);
+            PublishOutcome::Recorded(sequence)
         }
     }
 
@@ -596,15 +725,16 @@ where
     /// or `None` when no entry was stored for `key`. Retraction frees all
     /// per-entry state immediately without retaining a tombstone.
     pub fn retract(&mut self, key: &PresenceEntryKey<S, C, R, I>) -> Option<u64> {
-        let (stored_key, removed) = self.entries.remove_entry(key)?;
+        let entry_id = *self.key_to_id.get(key)?;
+        let removed = self.remove_entry_by_id(entry_id);
         self.next_sequence = self.next_sequence.saturating_add(1);
         let sequence = self.next_sequence;
-        self.changes.push(RetainedChange {
+        self.changes.push_back(RetainedChange {
             change: StoreChange {
                 sequence,
                 kind: StoreChangeKind::Retracted(StoreRetracted {
-                    key: stored_key,
-                    visibility: removed.visibility,
+                    key: removed.key,
+                    visibility: removed.state.visibility,
                 }),
             },
             visibility_transition: None,
@@ -618,9 +748,9 @@ where
         &self,
         key: &PresenceEntryKey<S, C, R, I>,
     ) -> Option<PresenceSnapshot<S, C, R, I, V, E>> {
-        self.entries
-            .get_key_value(key)
-            .map(|(stored_key, state)| self.materialize_snapshot(stored_key, state))
+        let entry_id = self.key_to_id.get(key)?;
+        let entry = self.entries.get(entry_id)?;
+        Some(self.materialize_snapshot(&entry.key, &entry.state))
     }
 
     /// Returns a materialized snapshot for one stored entry when the supplied
@@ -634,46 +764,33 @@ where
     where
         P: VisibilityPolicy<S, C, R, I, V>,
     {
-        self.entries
-            .get_key_value(key)
-            .and_then(|(stored_key, state)| {
-                let context = VisibilityContext::new(
-                    &stored_key.address,
-                    &stored_key.origin,
-                    &state.visibility,
-                );
-                if visibility.allows(&context) {
-                    Some(self.materialize_snapshot(stored_key, state))
-                } else {
-                    None
-                }
-            })
+        let entry_id = self.key_to_id.get(key)?;
+        let entry = self.entries.get(entry_id)?;
+        let context = VisibilityContext::new(
+            &entry.key.address,
+            &entry.key.origin,
+            &entry.state.visibility,
+        );
+        if visibility.allows(&context) {
+            Some(self.materialize_snapshot(&entry.key, &entry.state))
+        } else {
+            None
+        }
     }
 
     /// Returns all stored snapshots for an addressed scope across origins.
-    ///
-    /// Snapshot order is unspecified.
     #[must_use]
     pub fn snapshots_for_address(
         &self,
         address: &PresenceAddress<S, C, R>,
     ) -> Vec<PresenceSnapshot<S, C, R, I, V, E>> {
-        self.entries
-            .iter()
-            .filter_map(|(key, state)| {
-                if &key.address == address {
-                    Some(self.materialize_snapshot(key, state))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        self.by_address
+            .get(address)
+            .map_or_else(Vec::new, |ids| self.materialize_ids(ids.iter().copied()))
     }
 
     /// Returns all visible stored snapshots for an addressed scope across
     /// origins.
-    ///
-    /// Snapshot order is unspecified.
     #[must_use]
     pub fn snapshots_for_address_visible<P>(
         &self,
@@ -683,40 +800,21 @@ where
     where
         P: VisibilityPolicy<S, C, R, I, V>,
     {
-        self.entries
-            .iter()
-            .filter_map(|(key, state)| {
-                let context = VisibilityContext::new(&key.address, &key.origin, &state.visibility);
-                if &key.address == address && visibility.allows(&context) {
-                    Some(self.materialize_snapshot(key, state))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        self.by_address.get(address).map_or_else(Vec::new, |ids| {
+            self.materialize_ids_visible(ids.iter().copied(), visibility)
+        })
     }
 
     /// Returns all stored snapshots for a context across addresses and origins.
-    ///
-    /// Snapshot order is unspecified.
     #[must_use]
     pub fn snapshots_in_context(&self, context: &C) -> Vec<PresenceSnapshot<S, C, R, I, V, E>> {
-        self.entries
-            .iter()
-            .filter_map(|(key, state)| {
-                if &key.address.context == context {
-                    Some(self.materialize_snapshot(key, state))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        self.by_context
+            .get(context)
+            .map_or_else(Vec::new, |ids| self.materialize_ids(ids.iter().copied()))
     }
 
     /// Returns all visible stored snapshots for a context across addresses and
     /// origins.
-    ///
-    /// Snapshot order is unspecified.
     #[must_use]
     pub fn snapshots_in_context_visible<P>(
         &self,
@@ -726,18 +824,34 @@ where
     where
         P: VisibilityPolicy<S, C, R, I, V>,
     {
-        self.entries
-            .iter()
-            .filter_map(|(key, state)| {
-                let vis_context =
-                    VisibilityContext::new(&key.address, &key.origin, &state.visibility);
-                if &key.address.context == context && visibility.allows(&vis_context) {
-                    Some(self.materialize_snapshot(key, state))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        self.by_context.get(context).map_or_else(Vec::new, |ids| {
+            self.materialize_ids_visible(ids.iter().copied(), visibility)
+        })
+    }
+
+    /// Returns all stored snapshots for one subject across all contexts,
+    /// resources, and origins.
+    #[must_use]
+    pub fn snapshots_for_subject(&self, subject: &S) -> Vec<PresenceSnapshot<S, C, R, I, V, E>> {
+        self.by_subject
+            .get(subject)
+            .map_or_else(Vec::new, |ids| self.materialize_ids(ids.iter().copied()))
+    }
+
+    /// Returns all visible stored snapshots for one subject across all
+    /// contexts, resources, and origins.
+    #[must_use]
+    pub fn snapshots_for_subject_visible<P>(
+        &self,
+        subject: &S,
+        visibility: &P,
+    ) -> Vec<PresenceSnapshot<S, C, R, I, V, E>>
+    where
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        self.by_subject.get(subject).map_or_else(Vec::new, |ids| {
+            self.materialize_ids_visible(ids.iter().copied(), visibility)
+        })
     }
 
     /// Returns a projected summary for one subject in a context using the
@@ -767,11 +881,7 @@ where
     where
         P: SubjectProjectionPolicy<S, C, R, I, V, E>,
     {
-        let snapshots = self
-            .sequenced_snapshots_in_context(context)
-            .into_iter()
-            .filter(|entry| &entry.snapshot.address.subject == subject)
-            .collect::<Vec<_>>();
+        let snapshots = self.sequenced_snapshots_for_subject_in_context(subject, context);
 
         group_snapshots_by_subject(snapshots)
             .into_iter()
@@ -813,11 +923,8 @@ where
         VP: VisibilityPolicy<S, C, R, I, V>,
         PP: SubjectProjectionPolicy<S, C, R, I, V, E>,
     {
-        let snapshots = self
-            .sequenced_snapshots_in_context_visible(context, visibility)
-            .into_iter()
-            .filter(|entry| &entry.snapshot.address.subject == subject)
-            .collect::<Vec<_>>();
+        let snapshots =
+            self.sequenced_snapshots_for_subject_in_context_visible(subject, context, visibility);
 
         group_snapshots_by_subject(snapshots)
             .into_iter()
@@ -889,58 +996,199 @@ where
             .collect()
     }
 
-    /// Removes expired entries and returns how many were pruned.
-    pub fn expire(&mut self, now: Timestamp) -> usize {
-        let expired_keys = self
-            .entries
-            .iter()
-            .filter_map(|(key, state)| {
-                if state.expiry.is_expired_by(now) {
-                    Some(key.clone())
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
+    /// Returns projected per-context summaries for one subject across all
+    /// contexts using the default subject projection policy.
+    #[must_use]
+    pub fn subject_summaries_for_subject(
+        &self,
+        subject: &S,
+    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>> {
+        self.subject_summaries_for_subject_with_policy(subject, &DefaultSubjectProjectionPolicy)
+    }
 
-        for key in &expired_keys {
-            let removed = self
-                .entries
-                .remove(key)
-                .expect("expired entry should still exist during removal");
+    /// Returns projected per-context summaries for one subject across all
+    /// contexts using the provided subject projection policy.
+    #[must_use]
+    pub fn subject_summaries_for_subject_with_policy<P>(
+        &self,
+        subject: &S,
+        policy: &P,
+    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
+    where
+        P: SubjectProjectionPolicy<S, C, R, I, V, E>,
+    {
+        group_snapshots_by_context(self.sequenced_snapshots_for_subject(subject))
+            .into_iter()
+            .map(|group| summarize_subject(group, policy))
+            .collect()
+    }
+
+    /// Returns visible projected per-context summaries for one subject across
+    /// all contexts using the default subject projection policy.
+    #[must_use]
+    pub fn subject_summaries_for_subject_visible<P>(
+        &self,
+        subject: &S,
+        visibility: &P,
+    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
+    where
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        self.subject_summaries_for_subject_visible_with_policy(
+            subject,
+            visibility,
+            &DefaultSubjectProjectionPolicy,
+        )
+    }
+
+    /// Returns visible projected per-context summaries for one subject across
+    /// all contexts using the provided visibility and projection policies.
+    #[must_use]
+    pub fn subject_summaries_for_subject_visible_with_policy<VP, PP>(
+        &self,
+        subject: &S,
+        visibility: &VP,
+        policy: &PP,
+    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
+    where
+        VP: VisibilityPolicy<S, C, R, I, V>,
+        PP: SubjectProjectionPolicy<S, C, R, I, V, E>,
+    {
+        group_snapshots_by_context(
+            self.sequenced_snapshots_for_subject_visible(subject, visibility),
+        )
+        .into_iter()
+        .map(|group| summarize_subject(group, policy))
+        .collect()
+    }
+
+    /// Removes expired entries in deterministic `(deadline, insertion_order)`
+    /// order and returns how many were pruned.
+    ///
+    /// Ordering by expiry deadline and internal insertion order keeps assigned
+    /// sequence numbers deterministic without requiring [`Ord`] on key types,
+    /// and skips non-expiring or future entries.
+    pub fn expire(&mut self, now: Timestamp) -> usize {
+        let mut removed_count = 0;
+
+        while let Some(&(deadline, entry_id)) = self.by_expiry.first() {
+            if deadline > now {
+                break;
+            }
+            let removed = self.remove_entry_by_id(entry_id);
             self.next_sequence = self.next_sequence.saturating_add(1);
-            self.changes.push(RetainedChange {
+            self.changes.push_back(RetainedChange {
                 change: StoreChange {
                     sequence: self.next_sequence,
                     kind: StoreChangeKind::Expired(StoreExpired {
-                        key: key.clone(),
-                        visibility: removed.visibility,
+                        key: removed.key,
+                        visibility: removed.state.visibility,
                     }),
                 },
                 visibility_transition: None,
             });
+            removed_count += 1;
         }
 
-        expired_keys.len()
+        removed_count
+    }
+
+    fn insert_entry(&mut self, key: PresenceEntryKey<S, C, R, I>, state: SnapshotState<V, E>) {
+        self.next_entry_id = self.next_entry_id.saturating_add(1);
+        let id = self.next_entry_id;
+
+        if let Expiry::At(deadline) = state.expiry {
+            self.by_expiry.insert((deadline, id));
+        }
+
+        insert_bucket(&mut self.by_context, key.address.context.clone(), id);
+        insert_bucket(&mut self.by_subject, key.address.subject.clone(), id);
+        insert_bucket(&mut self.by_address, key.address.clone(), id);
+        self.key_to_id.insert(key.clone(), id);
+        self.entries.insert(id, StoredEntry { key, state });
+    }
+
+    fn update_expiry_index(&mut self, id: u64, old_expiry: Expiry, new_expiry: Expiry) {
+        if old_expiry == new_expiry {
+            return;
+        }
+        if let Expiry::At(deadline) = old_expiry {
+            self.by_expiry.remove(&(deadline, id));
+        }
+        if let Expiry::At(deadline) = new_expiry {
+            self.by_expiry.insert((deadline, id));
+        }
+    }
+
+    fn remove_entry_by_id(&mut self, id: u64) -> StoredEntry<S, C, R, I, V, E> {
+        let removed = self
+            .entries
+            .remove(&id)
+            .expect("indexed entry id should still exist during removal");
+        self.key_to_id.remove(&removed.key);
+        remove_bucket(&mut self.by_context, &removed.key.address.context, id);
+        remove_bucket(&mut self.by_subject, &removed.key.address.subject, id);
+        remove_bucket(&mut self.by_address, &removed.key.address, id);
+        if let Expiry::At(deadline) = removed.state.expiry {
+            self.by_expiry.remove(&(deadline, id));
+        }
+        removed
+    }
+
+    fn sequenced_snapshots_for_subject_in_context(
+        &self,
+        subject: &S,
+        context: &C,
+    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>> {
+        let (Some(subject_ids), Some(context_ids)) =
+            (self.by_subject.get(subject), self.by_context.get(context))
+        else {
+            return Vec::new();
+        };
+
+        let (smaller, larger) = if subject_ids.len() <= context_ids.len() {
+            (subject_ids, context_ids)
+        } else {
+            (context_ids, subject_ids)
+        };
+
+        self.materialize_sequenced_ids(smaller.iter().copied().filter(|id| larger.contains(id)))
+    }
+
+    fn sequenced_snapshots_for_subject_in_context_visible<P>(
+        &self,
+        subject: &S,
+        context: &C,
+        visibility: &P,
+    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>>
+    where
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        let (Some(subject_ids), Some(context_ids)) =
+            (self.by_subject.get(subject), self.by_context.get(context))
+        else {
+            return Vec::new();
+        };
+
+        let (smaller, larger) = if subject_ids.len() <= context_ids.len() {
+            (subject_ids, context_ids)
+        } else {
+            (context_ids, subject_ids)
+        };
+
+        self.materialize_sequenced_ids_visible(
+            smaller.iter().copied().filter(|id| larger.contains(id)),
+            visibility,
+        )
     }
 
     fn sequenced_snapshots_in_context(
         &self,
         context: &C,
     ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>> {
-        self.entries
-            .iter()
-            .filter_map(|(key, state)| {
-                if &key.address.context == context {
-                    Some(SequencedSnapshot {
-                        recorded_sequence: state.last_recorded_sequence,
-                        snapshot: self.materialize_snapshot(key, state),
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect()
+        self.by_context.get(context).map_or_else(Vec::new, |ids| {
+            self.materialize_sequenced_ids(ids.iter().copied())
+        })
     }
 
     fn sequenced_snapshots_in_context_visible<P>(
@@ -951,21 +1199,108 @@ where
     where
         P: VisibilityPolicy<S, C, R, I, V>,
     {
-        self.entries
-            .iter()
-            .filter_map(|(key, state)| {
-                let vis_context =
-                    VisibilityContext::new(&key.address, &key.origin, &state.visibility);
-                if &key.address.context == context && visibility.allows(&vis_context) {
-                    Some(SequencedSnapshot {
-                        recorded_sequence: state.last_recorded_sequence,
-                        snapshot: self.materialize_snapshot(key, state),
-                    })
-                } else {
-                    None
-                }
+        self.by_context.get(context).map_or_else(Vec::new, |ids| {
+            self.materialize_sequenced_ids_visible(ids.iter().copied(), visibility)
+        })
+    }
+
+    fn sequenced_snapshots_for_subject(
+        &self,
+        subject: &S,
+    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>> {
+        self.by_subject.get(subject).map_or_else(Vec::new, |ids| {
+            self.materialize_sequenced_ids(ids.iter().copied())
+        })
+    }
+
+    fn sequenced_snapshots_for_subject_visible<P>(
+        &self,
+        subject: &S,
+        visibility: &P,
+    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>>
+    where
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        self.by_subject.get(subject).map_or_else(Vec::new, |ids| {
+            self.materialize_sequenced_ids_visible(ids.iter().copied(), visibility)
+        })
+    }
+
+    fn materialize_ids<It>(&self, ids: It) -> Vec<PresenceSnapshot<S, C, R, I, V, E>>
+    where
+        It: IntoIterator<Item = u64>,
+    {
+        ids.into_iter()
+            .filter_map(|id| self.entries.get(&id))
+            .map(|entry| self.materialize_snapshot(&entry.key, &entry.state))
+            .collect()
+    }
+
+    fn materialize_ids_visible<It, P>(
+        &self,
+        ids: It,
+        visibility: &P,
+    ) -> Vec<PresenceSnapshot<S, C, R, I, V, E>>
+    where
+        It: IntoIterator<Item = u64>,
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        ids.into_iter()
+            .filter_map(|id| self.entries.get(&id))
+            .filter_map(|entry| {
+                let vis_context = VisibilityContext::new(
+                    &entry.key.address,
+                    &entry.key.origin,
+                    &entry.state.visibility,
+                );
+                visibility
+                    .allows(&vis_context)
+                    .then(|| self.materialize_snapshot(&entry.key, &entry.state))
             })
             .collect()
+    }
+
+    fn materialize_sequenced_ids<It>(&self, ids: It) -> Vec<SequencedSnapshot<S, C, R, I, V, E>>
+    where
+        It: IntoIterator<Item = u64>,
+    {
+        ids.into_iter()
+            .filter_map(|id| self.entries.get(&id))
+            .map(|entry| SequencedSnapshot {
+                recorded_sequence: entry.state.last_recorded_sequence,
+                snapshot: self.materialize_snapshot(&entry.key, &entry.state),
+            })
+            .collect()
+    }
+
+    fn materialize_sequenced_ids_visible<It, P>(
+        &self,
+        ids: It,
+        visibility: &P,
+    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>>
+    where
+        It: IntoIterator<Item = u64>,
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        ids.into_iter()
+            .filter_map(|id| self.entries.get(&id))
+            .filter_map(|entry| {
+                let vis_context = VisibilityContext::new(
+                    &entry.key.address,
+                    &entry.key.origin,
+                    &entry.state.visibility,
+                );
+                visibility.allows(&vis_context).then(|| SequencedSnapshot {
+                    recorded_sequence: entry.state.last_recorded_sequence,
+                    snapshot: self.materialize_snapshot(&entry.key, &entry.state),
+                })
+            })
+            .collect()
+    }
+
+    fn first_change_index_after(&self, since: u64) -> usize {
+        self.changes
+            .partition_point(|entry| entry.change.sequence <= since)
     }
 
     fn materialize_snapshot(
@@ -1036,6 +1371,52 @@ where
             .iter()
             .map(|(_, facet)| facet.clone())
             .collect(),
+    }
+}
+
+fn insert_bucket<K>(index: &mut HashMap<K, BTreeSet<u64>>, key: K, entry_id: u64)
+where
+    K: Eq + core::hash::Hash,
+{
+    match index.entry(key) {
+        Entry::Occupied(mut entry) => {
+            entry.get_mut().insert(entry_id);
+        }
+        Entry::Vacant(entry) => {
+            let mut ids = BTreeSet::new();
+            ids.insert(entry_id);
+            entry.insert(ids);
+        }
+    }
+}
+
+fn remove_bucket<K>(index: &mut HashMap<K, BTreeSet<u64>>, key: &K, entry_id: u64)
+where
+    K: Eq + core::hash::Hash,
+{
+    let remove_key = if let Some(ids) = index.get_mut(key) {
+        ids.remove(&entry_id);
+        ids.is_empty()
+    } else {
+        false
+    };
+    if remove_key {
+        index.remove(key);
+    }
+}
+
+fn change_address<S, C, R, I, V, E>(
+    kind: &StoreChangeKind<S, C, R, I, V, E>,
+) -> &PresenceAddress<S, C, R>
+where
+    E: ExtensionFacet,
+{
+    match kind {
+        StoreChangeKind::Published(update) => &update.address,
+        StoreChangeKind::Expired(expired) => &expired.key.address,
+        StoreChangeKind::Retracted(retracted) => &retracted.key.address,
+        StoreChangeKind::Hidden(hidden) => &hidden.key.address,
+        StoreChangeKind::Revealed(snapshot) => &snapshot.address,
     }
 }
 
@@ -1173,7 +1554,7 @@ mod tests {
 
     use super::{
         InMemoryStore, PresenceEntryKey, PublishOutcome, RetainedStatus, StoreChangeKind,
-        StoreExpired, StoreHidden, StoreRetracted, VisibilityContext, WatcherCursor,
+        StoreExpired, StoreHidden, StoreRetracted, VisibilityContext, WatchScope, WatcherCursor,
         by_visibility_label,
     };
     use ruthere_core::{
@@ -2259,6 +2640,7 @@ mod tests {
         }));
         assert!(initial_panic.is_err());
         assert!(store.is_empty());
+        assert_eq!(store.next_expiry(), None);
         assert_eq!(store.last_sequence(), 0);
         assert!(
             store
@@ -2289,7 +2671,7 @@ mod tests {
 
         // 3. Panic during update after semantic change detection short-circuits
         //    (activity change plus expiry change to Never) leaves stored state,
-        //    sequence, watcher status, and expiry behavior consistent.
+        //    expiry index, sequence, and watcher status consistent.
         let update_panic = catch_unwind(AssertUnwindSafe(|| {
             store.publish(
                 PresenceUpdate::new(
@@ -2305,6 +2687,7 @@ mod tests {
         }));
         assert!(update_panic.is_err());
         assert_eq!(store.last_sequence(), 1);
+        assert_eq!(store.next_expiry(), Some(Timestamp::new(50)));
         assert!(matches!(cursor.status(&store), RetainedStatus::UpToDate));
         assert!(
             cursor
@@ -2317,6 +2700,7 @@ mod tests {
         // Original deadline at t=50 must still expire cleanly without panicking.
         assert_eq!(store.expire(Timestamp::new(50)), 1);
         assert!(store.is_empty());
+        assert_eq!(store.next_expiry(), None);
     }
 
     #[test]
@@ -3284,5 +3668,313 @@ mod tests {
         assert_eq!(after_recorded.activity, Some(Activity::Custom(3)));
         assert_eq!(after_recorded.dominant_resource, Some(10_u64));
         assert_eq!(after_recorded.dominant_origin, 100_u64);
+    }
+
+    #[test]
+    fn cross_context_subject_queries_return_all_contexts_for_one_subject() {
+        let mut store = InMemoryStore::<
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+        >::new();
+        let team_view = by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(
+                visibility,
+                Visibility::Public | Visibility::Restricted("team")
+            )
+        });
+
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new("agent-1", "repo-a", Some("worktree-1")),
+                "agent-self",
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Editing),
+        );
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new("agent-1", "repo-a", Some("terminal-1")),
+                "supervisor",
+                Visibility::Public,
+                Timestamp::new(11),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Observing),
+        );
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new("agent-1", "repo-b", Some("worktree-2")),
+                "agent-self",
+                Visibility::Restricted("team"),
+                Timestamp::new(12),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Acting),
+        );
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new("agent-1", "repo-secret", Some("worktree-3")),
+                "agent-self",
+                Visibility::Private,
+                Timestamp::new(13),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Acting),
+        );
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new("alice", "repo-a", Some("ide")),
+                "editor",
+                Visibility::Public,
+                Timestamp::new(14),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Observing),
+        );
+
+        assert_eq!(store.snapshots_for_subject(&"agent-1").len(), 4);
+        assert_eq!(
+            store
+                .snapshots_for_subject_visible(&"agent-1", &team_view)
+                .len(),
+            3
+        );
+
+        let mut all_summaries = store.subject_summaries_for_subject(&"agent-1");
+        all_summaries.sort_by_key(|summary| summary.context);
+        assert_eq!(all_summaries.len(), 3);
+        assert_eq!(all_summaries[0].context, "repo-a");
+        assert_eq!(all_summaries[0].resources.len(), 2);
+        assert_eq!(all_summaries[0].activity, Some(Activity::Editing));
+        assert_eq!(all_summaries[1].context, "repo-b");
+        assert_eq!(all_summaries[2].context, "repo-secret");
+
+        let mut visible_summaries =
+            store.subject_summaries_for_subject_visible(&"agent-1", &team_view);
+        visible_summaries.sort_by_key(|summary| summary.context);
+        assert_eq!(visible_summaries.len(), 2);
+        assert_eq!(visible_summaries[0].context, "repo-a");
+        assert_eq!(visible_summaries[1].context, "repo-b");
+    }
+
+    #[test]
+    fn expiry_index_tracks_next_expiry_and_expires_deterministically() {
+        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        assert_eq!(store.next_expiry(), None);
+
+        let addr_a = PresenceAddress::new(1_u64, 10_u64, Some(1_u64));
+        let addr_b = PresenceAddress::new(2_u64, 10_u64, Some(2_u64));
+        let addr_c = PresenceAddress::new(3_u64, 10_u64, Some(3_u64));
+
+        // Insert out of deadline order: B(30), A(20), C(20).
+        store.publish(
+            PresenceUpdate::new(
+                addr_b.clone(),
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(1),
+                Expiry::At(Timestamp::new(30)),
+            )
+            .set_activity(Activity::Observing),
+        );
+        store.publish(
+            PresenceUpdate::new(
+                addr_a.clone(),
+                101_u64,
+                Visibility::Public,
+                Timestamp::new(2),
+                Expiry::At(Timestamp::new(20)),
+            )
+            .set_activity(Activity::Observing),
+        );
+        store.publish(
+            PresenceUpdate::new(
+                addr_c.clone(),
+                102_u64,
+                Visibility::Public,
+                Timestamp::new(3),
+                Expiry::At(Timestamp::new(20)),
+            )
+            .set_activity(Activity::Observing),
+        );
+
+        assert_eq!(store.next_expiry(), Some(Timestamp::new(20)));
+
+        // A liveness-only refresh extends A's expiry from 20 to 40.
+        let refreshed = store.publish(
+            PresenceUpdate::new(
+                addr_a.clone(),
+                101_u64,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::At(Timestamp::new(40)),
+            )
+            .set_last_seen(Timestamp::new(10)),
+        );
+        assert_eq!(refreshed, PublishOutcome::Refreshed);
+        assert_eq!(store.next_expiry(), Some(Timestamp::new(20)));
+
+        // Expire at t=35: C(20) expires before B(30); A(40) survives.
+        let removed = store.expire(Timestamp::new(35));
+        assert_eq!(removed, 2);
+        assert_eq!(store.next_expiry(), Some(Timestamp::new(40)));
+
+        let changes = store.changes_since(3).expect("changes should be queryable");
+        assert_eq!(changes.len(), 2);
+        assert!(matches!(
+            &changes[0].kind,
+            StoreChangeKind::Expired(StoreExpired { key, .. }) if key.address == addr_c
+        ));
+        assert!(matches!(
+            &changes[1].kind,
+            StoreChangeKind::Expired(StoreExpired { key, .. }) if key.address == addr_b
+        ));
+
+        // Retracting A clears the expiry index completely.
+        assert!(
+            store
+                .retract(&PresenceEntryKey::new(addr_a, 101_u64))
+                .is_some()
+        );
+        assert_eq!(store.next_expiry(), None);
+        assert!(store.snapshots_in_context(&10_u64).is_empty());
+        assert!(store.snapshots_for_subject(&1_u64).is_empty());
+    }
+
+    #[test]
+    fn scoped_watcher_filters_by_context_and_subject_and_advances_cursor() {
+        let mut store = InMemoryStore::<
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+        >::new();
+        let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
+            matches!(visibility, Visibility::Public)
+        });
+
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new("alice", "repo-a", Some("ide")),
+                "editor",
+                Visibility::Public,
+                Timestamp::new(1),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Editing),
+        );
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new("agent-1", "repo-b", Some("worker")),
+                "agent-self",
+                Visibility::Public,
+                Timestamp::new(2),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Acting),
+        );
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new("agent-1", "repo-a", Some("worker")),
+                "agent-self",
+                Visibility::Restricted("team"),
+                Timestamp::new(3),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Acting),
+        );
+
+        let repo_a_scope = WatchScope::Context("repo-a");
+        let agent_scope = WatchScope::Subject("agent-1");
+        let pair_scope = WatchScope::SubjectInContext {
+            subject: "agent-1",
+            context: "repo-b",
+        };
+
+        let mut repo_a_cursor = WatcherCursor::new();
+        assert!(matches!(
+            repo_a_cursor.status_visible_scoped(&store, &repo_a_scope, &public_only),
+            RetainedStatus::Pending
+        ));
+        let repo_a_public = repo_a_cursor
+            .poll_visible_scoped(&store, &repo_a_scope, &public_only)
+            .expect("scoped poll should succeed");
+        assert_eq!(repo_a_public.len(), 1);
+        assert_eq!(repo_a_public[0].sequence, 1);
+        assert_eq!(repo_a_cursor.sequence(), 3);
+
+        let mut agent_cursor = WatcherCursor::new();
+        let agent_changes = agent_cursor
+            .poll_scoped(&store, &agent_scope)
+            .expect("subject-scoped poll should succeed");
+        assert_eq!(agent_changes.len(), 2);
+        assert_eq!(agent_changes[0].sequence, 2);
+        assert_eq!(agent_changes[1].sequence, 3);
+        assert_eq!(agent_cursor.sequence(), 3);
+
+        let mut pair_cursor = WatcherCursor::new();
+        let pair_changes = pair_cursor
+            .poll_scoped(&store, &pair_scope)
+            .expect("subject-in-context poll should succeed");
+        assert_eq!(pair_changes.len(), 1);
+        assert_eq!(pair_changes[0].sequence, 2);
+        assert_eq!(pair_cursor.sequence(), 3);
+
+        // Compacting through #3 must not cause a gap for any of the active scoped cursors.
+        store.compact_changes_through(3);
+        assert!(matches!(
+            repo_a_cursor.status_visible_scoped(&store, &repo_a_scope, &public_only),
+            RetainedStatus::UpToDate
+        ));
+    }
+
+    #[test]
+    fn summary_ordering_is_deterministic_in_first_encounter_order() {
+        let mut store =
+            InMemoryStore::<&'static str, &'static str, &'static str, &'static str, ()>::new();
+
+        // Publish subjects in a specific non-alphabetical order within one context,
+        // and contexts in a specific non-alphabetical order for one subject.
+        for (subject, context, observed_at) in [
+            ("charlie", "ctx-z", 1_u64),
+            ("alice", "ctx-z", 2),
+            ("bob", "ctx-z", 3),
+            ("charlie", "ctx-a", 4),
+            ("charlie", "ctx-m", 5),
+            ("alice", "ctx-z", 6),
+        ] {
+            store.publish(
+                PresenceUpdate::new(
+                    PresenceAddress::new(subject, context, Some("r1")),
+                    "o1",
+                    Visibility::Public,
+                    Timestamp::new(observed_at),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Acting),
+            );
+        }
+
+        for _ in 0..8 {
+            let subjects: Vec<_> = store
+                .subject_summaries_in_context(&"ctx-z")
+                .into_iter()
+                .map(|summary| summary.subject)
+                .collect();
+            assert_eq!(subjects, alloc::vec!["charlie", "alice", "bob"]);
+
+            let contexts: Vec<_> = store
+                .subject_summaries_for_subject(&"charlie")
+                .into_iter()
+                .map(|summary| summary.context)
+                .collect();
+            assert_eq!(contexts, alloc::vec!["ctx-z", "ctx-a", "ctx-m"]);
+        }
     }
 }

@@ -22,7 +22,8 @@ use ruthere_store::InMemoryStore;
 pub use ruthere_store::{
     LabelVisibilityPolicy, PresenceEntryKey, PublishOutcome, RetainedChanges, RetainedGap,
     RetainedResult, RetainedStatus, StoreChange, StoreChangeKind, StoreExpired, StoreHidden,
-    StoreRetracted, VisibilityContext, VisibilityPolicy, WatcherCursor, by_visibility_label,
+    StoreRetracted, VisibilityContext, VisibilityPolicy, WatchScope, WatcherCursor,
+    by_visibility_label,
 };
 mod traits;
 pub use traits::{PresenceIngress, PresenceWatch};
@@ -95,6 +96,13 @@ where
     #[must_use]
     pub const fn retained_floor_sequence(&self) -> u64 {
         self.store.retained_floor_sequence()
+    }
+
+    /// Returns the earliest finite expiry deadline among stored entries, if
+    /// any.
+    #[must_use]
+    pub fn next_expiry(&self) -> Option<Timestamp> {
+        self.store.next_expiry()
     }
 
     /// Returns a read-only view of the underlying store.
@@ -193,6 +201,65 @@ where
     {
         cursor.poll_visible(&self.store, visibility)
     }
+
+    /// Returns the retained-log status for changes matching `scope` at one
+    /// watcher cursor.
+    #[must_use]
+    pub fn pending_status_scoped(
+        &self,
+        cursor: WatcherCursor,
+        scope: &WatchScope<S, C>,
+    ) -> RetainedStatus {
+        cursor.status_scoped(&self.store, scope)
+    }
+
+    /// Returns the retained-log status for visible changes matching `scope` at
+    /// one watcher cursor.
+    #[must_use]
+    pub fn pending_status_visible_scoped<P>(
+        &self,
+        cursor: WatcherCursor,
+        scope: &WatchScope<S, C>,
+        visibility: &P,
+    ) -> RetainedStatus
+    where
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        cursor.status_visible_scoped(&self.store, scope, visibility)
+    }
+
+    /// Drains retained changes matching `scope` beyond the cursor and advances
+    /// it to the server's current sequence tail, or returns a retained-gap
+    /// error.
+    ///
+    /// A cursor tracks one logical watch scope; widening `scope` requires
+    /// rebuilding baseline state before continuing incremental polling.
+    pub fn poll_scoped(
+        &self,
+        cursor: &mut WatcherCursor,
+        scope: &WatchScope<S, C>,
+    ) -> RetainedChanges<S, C, R, I, V, E> {
+        cursor.poll_scoped(&self.store, scope)
+    }
+
+    /// Drains retained visible changes matching `scope` beyond the cursor and
+    /// advances it to the server's current sequence tail, or returns a
+    /// retained-gap error.
+    ///
+    /// A cursor tracks one logical scope and visibility view; widening `scope`
+    /// or visibility permissions requires rebuilding baseline state before
+    /// continuing incremental polling.
+    pub fn poll_visible_scoped<P>(
+        &self,
+        cursor: &mut WatcherCursor,
+        scope: &WatchScope<S, C>,
+        visibility: &P,
+    ) -> RetainedChanges<S, C, R, I, V, E>
+    where
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        cursor.poll_visible_scoped(&self.store, scope, visibility)
+    }
 }
 
 impl<S, C, R, I, V, E> PresenceIngress<S, C, R, I, V, E> for PresenceServer<S, C, R, I, V, E>
@@ -262,6 +329,46 @@ where
         P: VisibilityPolicy<S, C, R, I, V>,
     {
         Self::poll_visible(self, cursor, visibility)
+    }
+
+    fn pending_status_scoped(
+        &self,
+        cursor: WatcherCursor,
+        scope: &WatchScope<S, C>,
+    ) -> RetainedStatus {
+        Self::pending_status_scoped(self, cursor, scope)
+    }
+
+    fn pending_status_visible_scoped<P>(
+        &self,
+        cursor: WatcherCursor,
+        scope: &WatchScope<S, C>,
+        visibility: &P,
+    ) -> RetainedStatus
+    where
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        Self::pending_status_visible_scoped(self, cursor, scope, visibility)
+    }
+
+    fn poll_scoped(
+        &self,
+        cursor: &mut WatcherCursor,
+        scope: &WatchScope<S, C>,
+    ) -> RetainedChanges<S, C, R, I, V, E> {
+        Self::poll_scoped(self, cursor, scope)
+    }
+
+    fn poll_visible_scoped<P>(
+        &self,
+        cursor: &mut WatcherCursor,
+        scope: &WatchScope<S, C>,
+        visibility: &P,
+    ) -> RetainedChanges<S, C, R, I, V, E>
+    where
+        P: VisibilityPolicy<S, C, R, I, V>,
+    {
+        Self::poll_visible_scoped(self, cursor, scope, visibility)
     }
 }
 
@@ -550,5 +657,47 @@ mod tests {
             .expect("cursor should be queryable after baseline rebuild");
 
         assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn server_exposes_next_expiry_and_scoped_polling() {
+        let mut server = PresenceServer::<u64, u64, u64, u64, &'static str>::new();
+        assert_eq!(server.next_expiry(), None);
+
+        server.receive(
+            PresenceUpdate::new(
+                PresenceAddress::new(1, 10, Some(1)),
+                100,
+                Visibility::Public,
+                Timestamp::new(5),
+                Expiry::At(Timestamp::new(50)),
+            )
+            .set_activity(Activity::Editing),
+        );
+        server.receive(
+            PresenceUpdate::new(
+                PresenceAddress::new(2, 20, Some(2)),
+                101,
+                Visibility::Public,
+                Timestamp::new(6),
+                Expiry::At(Timestamp::new(30)),
+            )
+            .set_activity(Activity::Acting),
+        );
+
+        assert_eq!(server.next_expiry(), Some(Timestamp::new(30)));
+
+        let scope = super::WatchScope::Context(10);
+        let mut cursor = server.watcher_cursor();
+        assert!(matches!(
+            server.pending_status_scoped(cursor, &scope),
+            RetainedStatus::Pending
+        ));
+        let changes = server
+            .poll_scoped(&mut cursor, &scope)
+            .expect("scoped server poll should succeed");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].sequence, 1);
+        assert_eq!(cursor.sequence(), 2);
     }
 }
