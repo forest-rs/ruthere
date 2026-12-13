@@ -22,7 +22,7 @@ use ruthere_store::InMemoryStore;
 pub use ruthere_store::{
     LabelVisibilityPolicy, PresenceEntryKey, PublishOutcome, RetainedChanges, RetainedGap,
     RetainedResult, RetainedStatus, StoreChange, StoreChangeKind, StoreExpired, StoreHidden,
-    StoreRetracted, VisibilityContext, VisibilityPolicy, WatchScope, WatcherCursor,
+    StoreRetracted, StoreStats, VisibilityContext, VisibilityPolicy, WatchScope, WatcherCursor,
     by_visibility_label,
 };
 mod traits;
@@ -103,6 +103,13 @@ where
     #[must_use]
     pub fn next_expiry(&self) -> Option<Timestamp> {
         self.store.next_expiry()
+    }
+
+    /// Returns point-in-time diagnostic gauges and cumulative lifecycle
+    /// counters for the underlying store.
+    #[must_use]
+    pub fn stats(&self) -> StoreStats {
+        self.store.stats()
     }
 
     /// Returns a read-only view of the underlying store.
@@ -699,5 +706,13 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].sequence, 1);
         assert_eq!(cursor.sequence(), 2);
+
+        let stats = server.stats();
+        assert_eq!(stats.active_entries, 2);
+        assert_eq!(stats.active_contexts, 2);
+        assert_eq!(stats.active_subjects, 2);
+        assert_eq!(stats.expiring_entries, 2);
+        assert_eq!(stats.recorded_publishes, 2);
+        assert_eq!(stats.last_sequence, 2);
     }
 }
