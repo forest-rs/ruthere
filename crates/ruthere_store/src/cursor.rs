@@ -171,6 +171,34 @@ impl WatcherCursor {
         self.sequence = self.sequence.max(store.last_sequence());
         Ok(changes)
     }
+
+    /// Drains up to `max_changes` retained visible changes beyond the cursor
+    /// that match `scope`, advancing the cursor to the last scanned sequence
+    /// (or to the store tail when fewer than `max_changes` visible changes
+    /// remain).
+    ///
+    /// Traversal stops as soon as `max_changes` visible changes are collected,
+    /// avoiding quadratic rescanning during multi-batch catch-up.
+    pub fn poll_visible_scoped_bounded<Sc, P>(
+        &mut self,
+        store: &InMemoryStore<Sc>,
+        scope: &SchemaWatchScope<Sc>,
+        visibility: &P,
+        max_changes: usize,
+    ) -> RetainedChanges<Sc>
+    where
+        Sc: PresenceSchema,
+        P: VisibilityPolicy<Sc>,
+    {
+        let (changes, next_sequence) = store.changes_since_visible_scoped_bounded(
+            self.sequence,
+            scope,
+            visibility,
+            max_changes,
+        )?;
+        self.sequence = self.sequence.max(next_sequence);
+        Ok(changes)
+    }
 }
 
 impl From<u64> for WatcherCursor {

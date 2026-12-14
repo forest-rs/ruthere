@@ -90,6 +90,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruthere_watch"
+version = "0.1.0"
+dependencies = [
+ "hashbrown",
+ "ruthere_core",
+ "ruthere_server",
+ "ruthere_store",
+ "ruthere_wire",
+]
+
+[[package]]
 name = "ruthere_wire"
 version = "0.1.0"
 dependencies = [

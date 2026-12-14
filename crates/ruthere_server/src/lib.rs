@@ -272,6 +272,23 @@ where
     {
         cursor.poll_visible_scoped(&self.store, scope, visibility)
     }
+
+    /// Drains up to `max_changes` retained visible changes matching `scope`
+    /// beyond the cursor, advancing it to the last scanned sequence (or to the
+    /// server's sequence tail when fewer than `max_changes` visible changes
+    /// remain).
+    pub fn poll_visible_scoped_bounded<P>(
+        &self,
+        cursor: &mut WatcherCursor,
+        scope: &SchemaWatchScope<Sc>,
+        visibility: &P,
+        max_changes: usize,
+    ) -> RetainedChanges<Sc>
+    where
+        P: VisibilityPolicy<Sc>,
+    {
+        cursor.poll_visible_scoped_bounded(&self.store, scope, visibility, max_changes)
+    }
 }
 
 impl<Sc> PresenceIngress<Sc> for PresenceServer<Sc>

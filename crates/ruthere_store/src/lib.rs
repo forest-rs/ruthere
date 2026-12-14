@@ -740,6 +740,62 @@ where
             .collect())
     }
 
+    /// Returns up to `max_changes` visible retained store changes matching
+    /// `scope` with `sequence > since`, paired with the highest store sequence
+    /// scanned.
+    ///
+    /// Traversal stops immediately once `max_changes` visible changes have
+    /// been collected, keeping multi-chunk catch-up work linear in the number
+    /// of retained entries rather than quadratic. When fewer than
+    /// `max_changes` visible changes remain, the returned sequence advances to
+    /// [`Self::last_sequence`], skipping trailing out-of-scope or non-visible
+    /// changes.
+    ///
+    /// When `max_changes == 0`, no changes are materialized: the returned
+    /// sequence stays at `since` if at least one matching visible change
+    /// exists, or advances to [`Self::last_sequence`] if all pending changes
+    /// are excluded.
+    pub fn changes_since_visible_scoped_bounded<P>(
+        &self,
+        since: u64,
+        scope: &SchemaWatchScope<Sc>,
+        visibility: &P,
+        max_changes: usize,
+    ) -> RetainedResult<(Vec<StoreChange<Sc>>, u64)>
+    where
+        P: VisibilityPolicy<Sc>,
+    {
+        self.ensure_retained_since(since)?;
+        let start = self.first_change_index_after(since);
+
+        if max_changes == 0 {
+            for entry in self.changes.range(start..) {
+                if scope.matches(change_address(&entry.change.kind))
+                    && visible_change_for(entry, visibility).is_some()
+                {
+                    return Ok((Vec::new(), since));
+                }
+            }
+            return Ok((Vec::new(), since.max(self.last_sequence())));
+        }
+
+        let mut collected = Vec::new();
+        for entry in self.changes.range(start..) {
+            if !scope.matches(change_address(&entry.change.kind)) {
+                continue;
+            }
+            if let Some(change) = visible_change_for(entry, visibility) {
+                let seq = change.sequence;
+                collected.push(change);
+                if collected.len() == max_changes {
+                    return Ok((collected, seq));
+                }
+            }
+        }
+
+        Ok((collected, since.max(self.last_sequence())))
+    }
+
     /// Publishes an update into the store and returns its [`PublishOutcome`].
     ///
     /// Updates for a new `(address, origin)` entry are always recorded, and
@@ -1004,6 +1060,83 @@ where
         self.by_subject.get(subject).map_or_else(Vec::new, |ids| {
             self.materialize_ids_visible(ids.iter().copied(), visibility)
         })
+    }
+
+    /// Returns all stored snapshots matching `scope` in deterministic entry
+    /// insertion order.
+    ///
+    /// Scoped variants (`Context`, `Subject`, `SubjectInContext`) use secondary
+    /// indices; [`WatchScope::All`] scans all stored entries and should be
+    /// bounded by callers when materializing baselines across large stores.
+    #[must_use]
+    pub fn snapshots_in_scope(&self, scope: &SchemaWatchScope<Sc>) -> Vec<PresenceSnapshot<Sc>> {
+        match scope {
+            WatchScope::All => {
+                let mut ids: Vec<u64> = self.entries.keys().copied().collect();
+                ids.sort_unstable();
+                self.materialize_ids(ids)
+            }
+            WatchScope::Context(context) => self.snapshots_in_context(context),
+            WatchScope::Subject(subject) => self.snapshots_for_subject(subject),
+            WatchScope::SubjectInContext { subject, context } => {
+                let Some(subject_ids) = self.by_subject.get(subject) else {
+                    return Vec::new();
+                };
+                let Some(context_ids) = self.by_context.get(context) else {
+                    return Vec::new();
+                };
+                let (smaller, larger) = if subject_ids.len() <= context_ids.len() {
+                    (subject_ids, context_ids)
+                } else {
+                    (context_ids, subject_ids)
+                };
+                self.materialize_ids(smaller.iter().copied().filter(|id| larger.contains(id)))
+            }
+        }
+    }
+
+    /// Returns all visible stored snapshots matching `scope` in deterministic
+    /// entry insertion order.
+    ///
+    /// Intended for atomic watcher baseline capture alongside
+    /// [`Self::last_sequence`]. Scoped variants use secondary indices;
+    /// [`WatchScope::All`] scans all stored entries and should be bounded by
+    /// callers when materializing baselines across large stores.
+    #[must_use]
+    pub fn snapshots_in_scope_visible<P>(
+        &self,
+        scope: &SchemaWatchScope<Sc>,
+        visibility: &P,
+    ) -> Vec<PresenceSnapshot<Sc>>
+    where
+        P: VisibilityPolicy<Sc>,
+    {
+        match scope {
+            WatchScope::All => {
+                let mut ids: Vec<u64> = self.entries.keys().copied().collect();
+                ids.sort_unstable();
+                self.materialize_ids_visible(ids, visibility)
+            }
+            WatchScope::Context(context) => self.snapshots_in_context_visible(context, visibility),
+            WatchScope::Subject(subject) => self.snapshots_for_subject_visible(subject, visibility),
+            WatchScope::SubjectInContext { subject, context } => {
+                let Some(subject_ids) = self.by_subject.get(subject) else {
+                    return Vec::new();
+                };
+                let Some(context_ids) = self.by_context.get(context) else {
+                    return Vec::new();
+                };
+                let (smaller, larger) = if subject_ids.len() <= context_ids.len() {
+                    (subject_ids, context_ids)
+                } else {
+                    (context_ids, subject_ids)
+                };
+                self.materialize_ids_visible(
+                    smaller.iter().copied().filter(|id| larger.contains(id)),
+                    visibility,
+                )
+            }
+        }
     }
 
     /// Returns a projected summary for one subject in a context using the
@@ -4248,5 +4381,116 @@ mod tests {
         assert_eq!(summary.dominant_resource, Some(2_u64));
         assert_eq!(dominant.address.resource, Some(2_u64));
         assert_eq!(dominant.activity(), Some(Activity::Editing));
+    }
+
+    #[test]
+    fn snapshots_in_scope_returns_deterministic_filtered_baselines() {
+        let mut store = InMemoryStore::<UnitSchema>::new();
+        let _ = store.publish(PresenceUpdate::new(
+            PresenceAddress::new(1_u64, 10_u64, Some(1)),
+            100,
+            Visibility::Public,
+            Timestamp::new(1),
+            Expiry::Never,
+        ));
+        let _ = store.publish(PresenceUpdate::new(
+            PresenceAddress::new(1_u64, 20_u64, Some(2)),
+            101,
+            Visibility::Private,
+            Timestamp::new(2),
+            Expiry::Never,
+        ));
+        let _ = store.publish(PresenceUpdate::new(
+            PresenceAddress::new(2_u64, 10_u64, Some(3)),
+            102,
+            Visibility::Public,
+            Timestamp::new(3),
+            Expiry::Never,
+        ));
+
+        let public_only =
+            by_visibility_label(|vis: &Visibility<()>| matches!(vis, Visibility::Public));
+
+        let all_unfiltered = store.snapshots_in_scope(&WatchScope::All);
+        assert_eq!(
+            all_unfiltered.len(),
+            3,
+            "WatchScope::All returns all entries"
+        );
+        assert_eq!(
+            all_unfiltered.iter().map(|s| s.origin).collect::<Vec<_>>(),
+            alloc::vec![100, 101, 102],
+            "WatchScope::All preserves deterministic insertion order"
+        );
+
+        let all_visible = store.snapshots_in_scope_visible(&WatchScope::All, &public_only);
+        assert_eq!(
+            all_visible.iter().map(|s| s.origin).collect::<Vec<_>>(),
+            alloc::vec![100, 102],
+            "WatchScope::All visible omits private entries"
+        );
+
+        let ctx_visible = store.snapshots_in_scope_visible(&WatchScope::Context(10), &public_only);
+        assert_eq!(
+            ctx_visible.iter().map(|s| s.origin).collect::<Vec<_>>(),
+            alloc::vec![100, 102],
+            "WatchScope::Context filters to context 10"
+        );
+
+        let sub_unfiltered = store.snapshots_in_scope(&WatchScope::Subject(1));
+        assert_eq!(
+            sub_unfiltered.iter().map(|s| s.origin).collect::<Vec<_>>(),
+            alloc::vec![100, 101],
+            "WatchScope::Subject returns all contexts for subject 1"
+        );
+
+        let sub_ctx_visible = store.snapshots_in_scope_visible(
+            &WatchScope::SubjectInContext {
+                subject: 1,
+                context: 10,
+            },
+            &public_only,
+        );
+        assert_eq!(
+            sub_ctx_visible.iter().map(|s| s.origin).collect::<Vec<_>>(),
+            alloc::vec![100],
+            "WatchScope::SubjectInContext intersects subject and context"
+        );
+    }
+
+    #[test]
+    fn bounded_visible_scoped_poll_is_linear_across_catch_up() {
+        let mut store = InMemoryStore::<UnitSchema>::new();
+        for i in 1..=100_u64 {
+            let _ = store.publish(PresenceUpdate::new(
+                PresenceAddress::new(i, 10_u64, Some(i)),
+                i,
+                Visibility::Public,
+                Timestamp::new(i),
+                Expiry::Never,
+            ));
+        }
+
+        let evals = core::cell::Cell::new(0_usize);
+        let counting_policy = by_visibility_label(|_: &Visibility<()>| {
+            evals.set(evals.get() + 1);
+            true
+        });
+
+        let mut cursor = WatcherCursor::new();
+        let mut delivered = 0_usize;
+        while cursor.sequence() < store.last_sequence() {
+            let batch = cursor
+                .poll_visible_scoped_bounded(&store, &WatchScope::All, &counting_policy, 1)
+                .expect("bounded poll should succeed");
+            delivered += batch.len();
+        }
+
+        assert_eq!(delivered, 100, "all 100 visible changes must be delivered");
+        assert_eq!(
+            evals.get(),
+            100,
+            "bounded catch-up with batch size 1 must evaluate visibility linearly (100, not 5,050)"
+        );
     }
 }

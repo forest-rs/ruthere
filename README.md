@@ -31,6 +31,9 @@ Non-goals (for the foundational crates):
 - `ruthere_wire`: `no_std + alloc` portable, versioned (`v1`), format-agnostic
   wire DTOs (`serde`) and untrusted-input validation (`WireLimits`) sitting at
   the process boundary without adding `serde` to the four foundational crates.
+- `ruthere_watch`: `no_std + alloc`, runtime-agnostic watch, replication,
+  bounded slow-consumer buffering, and resynchronization state machines
+  (`WatchHost`, `RemoteReplica`, `BoundedWatchQueue`, `AsyncWatcher`).
 
 The runnable examples live as separate workspace crates under `examples/`.
 
