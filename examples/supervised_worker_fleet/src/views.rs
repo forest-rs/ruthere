@@ -21,8 +21,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ruthere_core::{Activity, Availability, PresenceSnapshot, Timestamp};
-use ruthere_store::{InMemoryStore, VisibilityPolicy};
+use ruthere::{
+    Activity, Availability, InMemoryStore, PresenceSnapshot, Timestamp, VisibilityPolicy,
+};
 
 use crate::policy::FleetViewer;
 use crate::schema::{
@@ -183,7 +184,7 @@ pub(crate) struct TaskHealthEntry {
 /// directly and must match the worker claim's current [`AssignmentId`] exactly.
 /// Sparse supervisor updates or clearing the worker's assignment facet
 /// therefore cannot resurrect stale verdicts or stale progress from an earlier
-/// assignment. Snapshots whose [`ruthere_core::Expiry`] has elapsed by `now`
+/// assignment. Snapshots whose [`ruthere::Expiry`] has elapsed by `now`
 /// are excluded even if [`InMemoryStore::expire`] has not been run yet.
 #[must_use]
 pub(crate) fn task_health_report(

@@ -12,20 +12,20 @@ use core::marker::PhantomData;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
+use ruthere::{PresenceEntryKey, PublishOutcome, WatchScope, by_visibility_label};
 use ruthere_core::{
     Activity, Availability, Expiry, ExtensionFacet, Never, PresenceAddress, PresenceSchema,
     PresenceUpdate, Schema, Timestamp, Visibility,
 };
-use ruthere_server::{PresenceEntryKey, PublishOutcome, WatchScope, by_visibility_label};
-use ruthere_wire::v1::{
-    ResyncReason, ViewToken, WatchPosition, WireDeltaBatch, WireWatchEvent, WireWatchRequest,
-};
-use ruthere_wire::{ClockDomain, WireError, WireLimitKind, WireLimits};
 
-use crate::{
+use super::{
     ApplyOutcome, AsyncWatcher, BoundedWatchQueue, QueuePushOutcome, RemoteReplica, ReplicaError,
     ReplicaState, WatchHost, WatchStepOutcome, WatchTransport,
 };
+use crate::v1::{
+    ResyncReason, ViewToken, WatchPosition, WireDeltaBatch, WireWatchEvent, WireWatchRequest,
+};
+use crate::{ClockDomain, WireError, WireLimitKind, WireLimits};
 
 type TestSchema = Schema<String, String, u64, u64, String>;
 

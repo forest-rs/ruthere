@@ -6,17 +6,14 @@ version = 4
 name = "associated_resource_flow"
 version = "0.1.0"
 dependencies = [
- "ruthere_core",
- "ruthere_store",
+ "ruthere",
 ]
 
 [[package]]
 name = "basic_presence_flow"
 version = "0.1.0"
 dependencies = [
- "ruthere_beacon",
- "ruthere_core",
- "ruthere_store",
+ "ruthere",
 ]
 
 [[package]]
@@ -38,10 +35,7 @@ dependencies = [
 name = "human_agent_workspace"
 version = "0.1.0"
 dependencies = [
- "ruthere_beacon",
- "ruthere_core",
- "ruthere_server",
- "ruthere_store",
+ "ruthere",
 ]
 
 [[package]]
@@ -63,9 +57,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "ruthere_beacon"
+name = "ruthere"
 version = "0.1.0"
 dependencies = [
+ "hashbrown",
  "ruthere_core",
 ]
 
@@ -74,39 +69,12 @@ name = "ruthere_core"
 version = "0.1.0"
 
 [[package]]
-name = "ruthere_server"
-version = "0.1.0"
-dependencies = [
- "ruthere_core",
- "ruthere_store",
-]
-
-[[package]]
-name = "ruthere_store"
-version = "0.1.0"
-dependencies = [
- "hashbrown",
- "ruthere_core",
-]
-
-[[package]]
-name = "ruthere_watch"
-version = "0.1.0"
-dependencies = [
- "hashbrown",
- "ruthere_core",
- "ruthere_server",
- "ruthere_store",
- "ruthere_wire",
-]
-
-[[package]]
 name = "ruthere_wire"
 version = "0.1.0"
 dependencies = [
  "hashbrown",
+ "ruthere",
  "ruthere_core",
- "ruthere_store",
  "serde",
 ]
 
@@ -144,10 +112,7 @@ dependencies = [
 name = "supervised_worker_fleet"
 version = "0.1.0"
 dependencies = [
- "ruthere_beacon",
- "ruthere_core",
- "ruthere_server",
- "ruthere_store",
+ "ruthere",
 ]
 
 [[package]]
@@ -171,8 +136,5 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 name = "watcher_presence_flow"
 version = "0.1.0"
 dependencies = [
- "ruthere_beacon",
- "ruthere_core",
- "ruthere_server",
- "ruthere_store",
+ "ruthere",
 ]

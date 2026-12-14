@@ -7,15 +7,14 @@ use core::fmt::{self, Debug};
 use core::marker::PhantomData;
 
 use hashbrown::HashMap;
+use ruthere::{PresenceEntryKey, SchemaEntryKey, SchemaWatchScope, StoreChangeKind};
 use ruthere_core::{
     Expiry, ExtensionFacet, FacetChange, PresenceFacet, PresenceFacetKind, PresenceSchema,
     PresenceSnapshot, PresenceUpdate, SchemaAddress, Timestamp, Visibility,
 };
-use ruthere_store::{PresenceEntryKey, SchemaEntryKey, SchemaWatchScope, StoreChangeKind};
-use ruthere_wire::v1::{
-    ResyncReason, WatchPosition, WireWatchEvent, WireWatchRequest, WireWatchScope,
-};
-use ruthere_wire::{ClockDomain, WireError, WireLimits};
+
+use crate::v1::{ResyncReason, WatchPosition, WireWatchEvent, WireWatchRequest, WireWatchScope};
+use crate::{ClockDomain, WireError, WireLimits};
 
 /// Synchronization state of a [`RemoteReplica`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

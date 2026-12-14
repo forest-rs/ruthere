@@ -1,10 +1,12 @@
 # ruthere_core
 
-`ruthere_core` is the semantic core for `ruthere`.
+`ruthere_core` is the dependency-free `#![no_std]` + `alloc` semantic core for
+`ruthere`.
 
-It defines `no_std + alloc` types for scoped, time-sensitive presence facts:
-keys, timestamps, expiry, visibility labels, built-in facets, extension facets,
-updates, and snapshots.
+It defines types for scoped, time-sensitive presence facts — schemas, addresses,
+timestamps, expiry, visibility labels, built-in facets, extension facets,
+updates, snapshots — along with write-side [`beacon`] helpers
+(`PresenceBeacon`, `ExpiryPolicy`) for lightweight publishers.
 
 `PresenceAddress` scopes truth by `subject`, `context`, and optional
 `resource`, while `origin` remains a distinct publisher axis on updates and
@@ -17,8 +19,6 @@ a direct endpoint, an associated object, a shared tracker, a shipment, or
 another contributor to the subject's presence view in a given context. `origin`
 is provenance for the asserted facts, not an ownership claim.
 
-Any wire format, transport envelope, or subscription runtime belongs in outer
-crates rather than in `ruthere_core`.
-
-It does not define store sequencing, subscriptions, watcher identity, or policy
-evaluation. Those runtime concerns are intended for later crates.
+Store reduction, projections, visibility evaluation, and process-local serving
+live in `ruthere`; versioned wire representations and remote replication live
+in `ruthere_wire`.

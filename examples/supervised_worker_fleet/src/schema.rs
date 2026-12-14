@@ -17,7 +17,7 @@
 
 use core::fmt;
 
-use ruthere_core::{ExtensionFacet, PresenceSchema, PresenceSnapshot, Timestamp};
+use ruthere::{ExtensionFacet, PresenceSchema, PresenceSnapshot, Timestamp};
 
 /// Identifier for a unit of work whose identity survives reassignment and
 /// worker crashes.

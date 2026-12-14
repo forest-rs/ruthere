@@ -19,21 +19,17 @@ Non-goals (for the foundational crates):
 
 ## Crates
 
-- `ruthere_core`: `no_std + alloc` semantic types for addresses, timestamps,
-  expiry, visibility labels, facets, updates, and snapshots.
-- `ruthere_store`: `no_std + alloc` in-memory reduction, retained changes,
-  expiry execution, visibility-filtered reads, subject summaries, and watcher
-  cursors.
-- `ruthere_server`: a small process-local server seam over `ruthere_store` for
-  ingest, expiry, and watcher polling.
-- `ruthere_beacon`: write-side helpers for building `PresenceUpdate` values
-  from stable publication metadata.
-- `ruthere_wire`: `no_std + alloc` portable, versioned (`v1`), format-agnostic
-  wire DTOs (`serde`) and untrusted-input validation (`WireLimits`) sitting at
-  the process boundary without adding `serde` to the four foundational crates.
-- `ruthere_watch`: `no_std + alloc`, runtime-agnostic watch, replication,
-  bounded slow-consumer buffering, and resynchronization state machines
-  (`WatchHost`, `RemoteReplica`, `BoundedWatchQueue`, `AsyncWatcher`).
+- `ruthere_core`: dependency-free `#![no_std]` + `alloc` semantic types for
+  schemas, addresses, timestamps, expiry, visibility labels, facets, updates,
+  snapshots, and write-side `beacon` helpers (`PresenceBeacon`, `ExpiryPolicy`).
+- `ruthere`: `#![no_std]` + `alloc` in-process presence runtime re-exporting
+  `ruthere_core` alongside `store` (in-memory reduction, retained changes,
+  expiry execution, visibility-filtered reads, subject projections, and watcher
+  cursors) and `server` (`PresenceServer`, `PresenceIngress`, `PresenceWatch`).
+- `ruthere_wire`: `#![no_std]` + `alloc` portable, versioned (`v1`),
+  format-agnostic wire DTOs (`serde`), untrusted-input validation
+  (`WireLimits`), and runtime-agnostic remote watch/resync replication
+  (`watch`: `WatchHost`, `BoundedWatchQueue`, `RemoteReplica`, `AsyncWatcher`).
 
 The runnable examples live as separate workspace crates under `examples/`.
 
@@ -51,11 +47,10 @@ The runnable examples live as separate workspace crates under `examples/`.
 ## Example
 
 ```rust
-use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
-use ruthere_core::{
-    Activity, Availability, PresenceAddress, Schema, Timestamp, Visibility,
+use ruthere::{
+    Activity, Availability, ExpiryPolicy, InMemoryStore, PresenceAddress, PresenceBeacon,
+    PublishOutcome, Schema, Timestamp, Visibility,
 };
-use ruthere_store::{InMemoryStore, PublishOutcome};
 
 type DocSchema = Schema<&'static str, &'static str, &'static str, &'static str, &'static str>;
 

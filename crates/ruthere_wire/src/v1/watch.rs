@@ -7,17 +7,17 @@ use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 
 use hashbrown::HashSet;
-use ruthere_core::{PresenceSchema, PresenceSnapshot, Visibility};
-use ruthere_store::{
+use ruthere::{
     PresenceEntryKey, RetainedGap, StoreChange, StoreChangeKind, StoreExpired, StoreHidden,
     StoreRetracted, WatchScope,
 };
+use ruthere_core::{PresenceSchema, PresenceSnapshot, Visibility};
 use serde::{Deserialize, Serialize};
 
 use crate::v1::{WireEntryKey, WireSchemaEntryKey, WireSnapshot, WireUpdate, WireVisibility};
 use crate::{ClockDomain, WireError, WireExtension, WireLimitKind, WireLimits};
 
-/// Portable wire representation of [`ruthere_store::WatchScope`].
+/// Portable wire representation of [`ruthere::WatchScope`].
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum WireWatchScope<S, C> {
     /// Observe changes across all subjects and contexts.
@@ -181,7 +181,7 @@ impl From<RetainedGap> for ResyncReason {
     }
 }
 
-/// Portable wire representation of [`ruthere_store::StoreExpired`].
+/// Portable wire representation of [`ruthere::StoreExpired`].
 #[derive(Serialize, Deserialize)]
 #[serde(bound(
     serialize = "Sc::Subject: Serialize, Sc::Context: Serialize, Sc::Resource: Serialize, Sc::Origin: Serialize, Sc::Visibility: Serialize",
@@ -288,7 +288,7 @@ where
     }
 }
 
-/// Portable wire representation of [`ruthere_store::StoreRetracted`].
+/// Portable wire representation of [`ruthere::StoreRetracted`].
 #[derive(Serialize, Deserialize)]
 #[serde(bound(
     serialize = "Sc::Subject: Serialize, Sc::Context: Serialize, Sc::Resource: Serialize, Sc::Origin: Serialize, Sc::Visibility: Serialize",
@@ -395,7 +395,7 @@ where
     }
 }
 
-/// Portable wire representation of [`ruthere_store::StoreHidden`].
+/// Portable wire representation of [`ruthere::StoreHidden`].
 ///
 /// Instructs an incremental watcher to drop the referenced entry without
 /// revealing the entry's new visibility label or updated facets.
@@ -506,7 +506,7 @@ where
     }
 }
 
-/// Portable wire representation of [`ruthere_store::StoreChangeKind`].
+/// Portable wire representation of [`ruthere::StoreChangeKind`].
 #[derive(Serialize, Deserialize)]
 #[serde(bound(
     serialize = "Sc::Subject: Serialize, Sc::Context: Serialize, Sc::Resource: Serialize, Sc::Origin: Serialize, Sc::Visibility: Serialize, Sc::Extension: WireExtension",
@@ -656,7 +656,7 @@ where
     }
 }
 
-/// Portable wire representation of [`ruthere_store::StoreChange`].
+/// Portable wire representation of [`ruthere::StoreChange`].
 #[derive(Serialize, Deserialize)]
 #[serde(bound(
     serialize = "Sc::Subject: Serialize, Sc::Context: Serialize, Sc::Resource: Serialize, Sc::Origin: Serialize, Sc::Visibility: Serialize, Sc::Extension: WireExtension",

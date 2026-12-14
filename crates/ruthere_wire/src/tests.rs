@@ -9,14 +9,14 @@ use core::fmt::{self, Debug};
 use core::hash::Hash;
 use core::marker::PhantomData;
 
+use ruthere::{
+    InMemoryStore, PresenceEntryKey, RetainedGap, StoreChange, StoreChangeKind, StoreExpired,
+    StoreHidden, StoreRetracted, WatchScope, by_visibility_label,
+};
 use ruthere_core::{
     Activity, Availability, BuiltinFacet, BuiltinFacetKind, Expiry, ExtensionFacet, FacetChange,
     Never, PresenceAddress, PresenceFacet, PresenceSchema, PresenceSnapshot, PresenceUpdate,
     Schema, Timestamp, Visibility,
-};
-use ruthere_store::{
-    InMemoryStore, PresenceEntryKey, RetainedGap, StoreChange, StoreChangeKind, StoreExpired,
-    StoreHidden, StoreRetracted, WatchScope, by_visibility_label,
 };
 use serde::de::{
     self, DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess,

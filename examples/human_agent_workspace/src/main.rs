@@ -22,9 +22,10 @@ mod policy;
 mod schema;
 mod views;
 
-use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
-use ruthere_core::{Activity, Availability, PresenceAddress, Timestamp, Visibility};
-use ruthere_server::{PresenceEntryKey, PresenceServer, StoreChangeKind, WatchScope};
+use ruthere::{
+    Activity, Availability, ExpiryPolicy, PresenceAddress, PresenceBeacon, PresenceEntryKey,
+    PresenceServer, StoreChangeKind, Timestamp, Visibility, WatchScope,
+};
 
 use policy::{Viewer, WorkspaceProjectionPolicy};
 use schema::{
@@ -390,10 +391,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
-    use ruthere_core::{Activity, Availability, Expiry, PresenceAddress, Timestamp, Visibility};
-    use ruthere_server::{
-        PresenceEntryKey, PresenceServer, PublishOutcome, StoreChangeKind, WatchScope,
+    use ruthere::{
+        Activity, Availability, Expiry, ExpiryPolicy, PresenceAddress, PresenceBeacon,
+        PresenceEntryKey, PresenceServer, PublishOutcome, StoreChangeKind, Timestamp, Visibility,
+        WatchScope,
     };
 
     use crate::policy::{Viewer, WorkspaceProjectionPolicy};

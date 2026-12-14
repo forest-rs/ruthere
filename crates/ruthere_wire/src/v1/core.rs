@@ -1,11 +1,11 @@
 // Copyright 2026 the ruthere Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use ruthere::PresenceEntryKey;
 use ruthere_core::{
     Activity, Availability, BuiltinFacet, BuiltinFacetKind, Expiry, ExtensionFacet, FacetChange,
     PresenceAddress, PresenceFacet, PresenceFacetKind, PresenceSchema, Timestamp, Visibility,
 };
-use ruthere_store::PresenceEntryKey;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::WireExtension;
@@ -618,7 +618,7 @@ pub type WireSchemaAddress<Sc> = WireAddress<
     <Sc as PresenceSchema>::Resource,
 >;
 
-/// Portable wire representation of [`ruthere_store::PresenceEntryKey`].
+/// Portable wire representation of [`ruthere::PresenceEntryKey`].
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct WireEntryKey<S, C, R, I> {
     /// Addressed presence scope.

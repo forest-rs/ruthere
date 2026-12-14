@@ -1,11 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/ruthere_beacon",
+    "crates/ruthere",
     "crates/ruthere_core",
-    "crates/ruthere_server",
-    "crates/ruthere_store",
-    "crates/ruthere_watch",
     "crates/ruthere_wire",
     "examples/associated_resource_flow",
     "examples/basic_presence_flow",
@@ -75,11 +72,8 @@ clippy.wildcard_dependencies = "warn"
 clippy.allow_attributes = "warn"
 
 [workspace.dependencies]
-ruthere_beacon = { path = "crates/ruthere_beacon" }
-ruthere_core = { path = "crates/ruthere_core" }
-ruthere_server = { path = "crates/ruthere_server" }
-ruthere_store = { path = "crates/ruthere_store" }
-ruthere_wire = { path = "crates/ruthere_wire" }
+ruthere = { path = "crates/ruthere", version = "0.1.0" }
+ruthere_core = { path = "crates/ruthere_core", version = "0.1.0" }
 
 hashbrown = { default-features = false, features = ["default-hasher"], version = "0.17.1" }
 serde = { default-features = false, features = ["alloc", "derive"], version = "1.0.219" }

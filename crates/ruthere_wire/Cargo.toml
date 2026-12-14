@@ -5,14 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Portable, versioned wire representations and serialization for ruthere"
+description = "Portable, versioned wire representations, serialization, and remote watch/resync replication for ruthere"
 keywords = ["presence", "realtime", "serialization", "wire"]
 categories = ["data-structures", "encoding", "no-std"]
 
 [dependencies]
 hashbrown.workspace = true
+ruthere.workspace = true
 ruthere_core.workspace = true
-ruthere_store.workspace = true
 serde.workspace = true
 
 [lints]
