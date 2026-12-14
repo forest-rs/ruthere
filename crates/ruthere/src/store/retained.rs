@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 /// Gap metadata returned when a retained-log query can no longer be answered
-/// exactly because [`crate::InMemoryStore::compact_changes_through`] pruned
-/// past the caller's cursor sequence.
+/// exactly—either because [`crate::InMemoryStore::compact_changes_through`]
+/// pruned past the caller's cursor sequence (`requested_since <
+/// retained_floor_sequence`), or because a restored cursor lies ahead of the
+/// store's current sequence tail (`requested_since > last_sequence`, for
+/// example after an in-memory store restart).
 ///
 /// Returned as the `Err` variant of [`RetainedResult`] (from
 /// `changes_since*` / `WatcherCursor::poll*`) or inside [`RetainedStatus::Gap`].

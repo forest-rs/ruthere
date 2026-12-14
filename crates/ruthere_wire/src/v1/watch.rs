@@ -158,15 +158,30 @@ pub enum ResyncReason {
         /// Current authoritative server epoch.
         current_epoch: u64,
     },
-    /// Retained history no longer covers the client's requested sequence, or
-    /// the requested sequence lay ahead of the server tail.
+    /// Authoritative server-reported gap: retained history no longer covers
+    /// the client's requested sequence, or the requested sequence lay ahead of
+    /// the server tail.
     RetainedGap {
         /// Sequence requested by the client.
         requested_since: u64,
-        /// Oldest sequence still queryable without resync.
+        /// Oldest sequence still queryable on the server without resync.
         retained_floor: u64,
-        /// Current sequence tail of the store.
+        /// Current sequence tail of the server store.
         last_sequence: u64,
+    },
+    /// Client-side sequence discontinuity detected by
+    /// [`crate::watch::RemoteReplica`]: an incoming [`WireDeltaBatch`] began
+    /// strictly after the replica's current sequence
+    /// (`received_from > expected_sequence`), indicating a missed or dropped
+    /// intervening batch rather than an authoritative server compaction gap.
+    SequenceDiscontinuity {
+        /// Replica's last applied sequence (highest `from.sequence` that could
+        /// advance contiguously).
+        expected_sequence: u64,
+        /// `from.sequence` carried by the incoming delta batch.
+        received_from: u64,
+        /// `to.sequence` carried by the incoming delta batch.
+        received_to: u64,
     },
     /// The observer's watch scope or authorization/visibility policy changed,
     /// invalidating the prior incremental baseline.

@@ -33,12 +33,16 @@
 //!
 //! # Authority Contracts
 //!
-//! - **Server-authoritative expiry:** [`RemoteReplica`] never runs local TTL
-//!   eviction against snapshot `expiry` fields. Because `ruthere::InMemoryStore`
-//!   coalesces liveness-only heartbeats (`PublishOutcome::Refreshed`) without
-//!   advancing the retained sequence, entries stay alive on remote replicas
-//!   until the server emits `Expired`, `Retracted`, `Hidden`, or a replacement
-//!   `Baseline`.
+//! - **Server-authoritative expiry & liveness lag:** [`RemoteReplica`] never
+//!   runs local TTL eviction against snapshot `expiry` fields. Because
+//!   `ruthere::InMemoryStore` coalesces liveness-only heartbeats
+//!   (`PublishOutcome::Refreshed`) without advancing the retained sequence,
+//!   entries stay alive on remote replicas until the server emits `Expired`,
+//!   `Retracted`, `Hidden`, or a replacement `Baseline`. For the same reason,
+//!   liveness-only fields (`observed_at`, `expiry`, and `LastSeen`) on an
+//!   incremental replica may lag behind the server or a freshly baselined peer
+//!   until a recorded update carrying those fields or a fresh baseline
+//!   arrives; semantic state and canonical facet ordering always remain exact.
 //! - **Projection authority:** [`RemoteReplica`] mirrors canonical per-(address,
 //!   origin) snapshots so clients can run custom snapshot-only policies or
 //!   derived operational views locally. Projections that rely on
@@ -85,7 +89,7 @@
 //!
 //! // 2. Two publications arrive while the consumer is not draining the queue.
 //! for (res, ts) in [("laptop", 100_u64), ("phone", 110)] {
-//!     host.receive(
+//!     host.try_receive(
 //!         PresenceUpdate::new(
 //!             PresenceAddress::new(
 //!                 String::from("alice"),
@@ -98,7 +102,8 @@
 //!             Expiry::Never,
 //!         )
 //!         .set_activity(Activity::Editing),
-//!     );
+//!     )
+//!     .unwrap();
 //! }
 //!
 //! let mut cursor = replica.position().unwrap();

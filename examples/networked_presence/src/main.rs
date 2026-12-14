@@ -608,6 +608,13 @@ fn print_watch_step(ui: &Ui, label: &str, outcome: WatchStepOutcome, replica_len
                     requested_epoch,
                     current_epoch,
                 } => format!("EpochMismatch ({requested_epoch} -> {current_epoch})"),
+                ResyncReason::SequenceDiscontinuity {
+                    expected_sequence,
+                    received_from,
+                    received_to,
+                } => format!(
+                    "SequenceDiscontinuity (expected=#{expected_sequence}, got #{received_from}..=#{received_to})"
+                ),
                 ResyncReason::ScopeOrPolicyChanged => "ScopeOrPolicyChanged".to_owned(),
                 ResyncReason::SlowConsumer => "SlowConsumer".to_owned(),
             };

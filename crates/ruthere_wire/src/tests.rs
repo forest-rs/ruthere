@@ -953,6 +953,21 @@ fn all_store_change_variants_and_watch_events_roundtrip() {
         "ResyncRequired event must round-trip"
     );
 
+    let discontinuity = WireWatchEvent::<BasicSchema>::ResyncRequired {
+        generation: 3,
+        reason: ResyncReason::SequenceDiscontinuity {
+            expected_sequence: 0,
+            received_from: 1,
+            received_to: 2,
+        },
+        current_position: WatchPosition::new(42, view, 2),
+    };
+    assert_eq!(
+        roundtrip_serde(&discontinuity),
+        discontinuity,
+        "SequenceDiscontinuity ResyncRequired event must round-trip"
+    );
+
     let req = WireWatchRequest::<BasicSchema>::Resume {
         generation: 4,
         scope: WireWatchScope::from(WatchScope::SubjectInContext {
