@@ -9,8 +9,9 @@ use core::marker::PhantomData;
 use hashbrown::HashMap;
 use ruthere::{PresenceEntryKey, SchemaEntryKey, SchemaWatchScope, StoreChangeKind};
 use ruthere_core::{
-    Expiry, ExtensionFacet, FacetChange, PresenceFacet, PresenceFacetKind, PresenceSchema,
-    PresenceSnapshot, PresenceUpdate, SchemaAddress, Timestamp, Visibility,
+    Activity, Availability, BuiltinFacet, BuiltinFacetKind, Expiry, ExtensionFacet, FacetChange,
+    PresenceFacet, PresenceFacetKind, PresenceSchema, PresenceSnapshot, PresenceUpdate,
+    SchemaAddress, Timestamp, Visibility,
 };
 
 use crate::v1::{ResyncReason, WatchPosition, WireWatchEvent, WireWatchRequest, WireWatchScope};
@@ -122,10 +123,7 @@ impl From<WireError> for ReplicaError {
     }
 }
 
-type StoredFacet<E> = (
-    PresenceFacetKind<<E as ExtensionFacet>::Kind>,
-    PresenceFacet<E>,
-);
+type StoredExtension<E> = (<E as ExtensionFacet>::Kind, E);
 
 struct ReplicaEntry<Sc>
 where
@@ -135,8 +133,13 @@ where
     visibility: Visibility<Sc::Visibility>,
     observed_at: Timestamp,
     expiry: Expiry,
-    /// Stored in deterministic first-insertion order, matching `InMemoryStore`.
-    facets: Vec<StoredFacet<Sc::Extension>>,
+    availability: Option<Availability>,
+    activity: Option<Activity>,
+    last_seen: Option<Timestamp>,
+    /// Extension facets stored in deterministic first-insertion order; built-in
+    /// facets are materialized in fixed canonical order (`Availability`,
+    /// `Activity`, `LastSeen`) ahead of extensions, matching `InMemoryStore`.
+    extensions: Vec<StoredExtension<Sc::Extension>>,
     schema: PhantomData<fn() -> Sc>,
 }
 
@@ -150,7 +153,10 @@ where
             visibility: self.visibility.clone(),
             observed_at: self.observed_at,
             expiry: self.expiry,
-            facets: self.facets.clone(),
+            availability: self.availability,
+            activity: self.activity,
+            last_seen: self.last_seen,
+            extensions: self.extensions.clone(),
             schema: PhantomData,
         }
     }
@@ -168,7 +174,10 @@ where
             .field("visibility", &self.visibility)
             .field("observed_at", &self.observed_at)
             .field("expiry", &self.expiry)
-            .field("facets", &self.facets)
+            .field("availability", &self.availability)
+            .field("activity", &self.activity)
+            .field("last_seen", &self.last_seen)
+            .field("extensions", &self.extensions)
             .finish()
     }
 }
@@ -179,19 +188,35 @@ where
 {
     fn from_snapshot(snapshot: PresenceSnapshot<Sc>) -> Self {
         let key = PresenceEntryKey::new(snapshot.address, snapshot.origin);
-        let facets = snapshot
-            .facets
-            .into_iter()
-            .map(|facet| (facet.kind(), facet))
-            .collect();
-        Self {
+        let mut entry = Self {
             key,
             visibility: snapshot.visibility,
             observed_at: snapshot.observed_at,
             expiry: snapshot.expiry,
-            facets,
+            availability: None,
+            activity: None,
+            last_seen: None,
+            extensions: Vec::new(),
             schema: PhantomData,
+        };
+        for facet in snapshot.facets {
+            match facet {
+                PresenceFacet::Builtin(BuiltinFacet::Availability(value)) => {
+                    entry.availability = Some(value);
+                }
+                PresenceFacet::Builtin(BuiltinFacet::Activity(value)) => {
+                    entry.activity = Some(value);
+                }
+                PresenceFacet::Builtin(BuiltinFacet::LastSeen(value)) => {
+                    entry.last_seen = Some(value);
+                }
+                PresenceFacet::Extension(ext) => {
+                    let kind = ext.kind();
+                    entry.upsert_extension(kind, ext);
+                }
+            }
         }
+        entry
     }
 
     fn from_update(update: PresenceUpdate<Sc>) -> Self {
@@ -200,7 +225,10 @@ where
             visibility: update.visibility,
             observed_at: update.observed_at,
             expiry: update.expiry,
-            facets: Vec::new(),
+            availability: None,
+            activity: None,
+            last_seen: None,
+            extensions: Vec::new(),
             schema: PhantomData,
         };
         entry.apply_changes(update.changes);
@@ -243,31 +271,81 @@ where
 
     fn apply_single_change(&mut self, change: FacetChange<Sc::Extension>) {
         match change {
-            FacetChange::Set(facet) => {
-                let kind = facet.kind();
-                if let Some((_, existing)) = self
-                    .facets
-                    .iter_mut()
-                    .find(|(stored_kind, _)| *stored_kind == kind)
-                {
-                    *existing = facet;
-                } else {
-                    self.facets.push((kind, facet));
-                }
+            FacetChange::Set(PresenceFacet::Builtin(BuiltinFacet::Availability(value))) => {
+                self.availability = Some(value);
             }
-            FacetChange::Clear(kind) => {
-                if let Some(index) = self
-                    .facets
-                    .iter()
-                    .position(|(stored_kind, _)| *stored_kind == kind)
-                {
-                    self.facets.remove(index);
-                }
+            FacetChange::Set(PresenceFacet::Builtin(BuiltinFacet::Activity(value))) => {
+                self.activity = Some(value);
+            }
+            FacetChange::Set(PresenceFacet::Builtin(BuiltinFacet::LastSeen(value))) => {
+                self.last_seen = Some(value);
+            }
+            FacetChange::Set(PresenceFacet::Extension(facet)) => {
+                let kind = facet.kind();
+                self.upsert_extension(kind, facet);
+            }
+            FacetChange::Clear(PresenceFacetKind::Builtin(BuiltinFacetKind::Availability)) => {
+                self.availability = None;
+            }
+            FacetChange::Clear(PresenceFacetKind::Builtin(BuiltinFacetKind::Activity)) => {
+                self.activity = None;
+            }
+            FacetChange::Clear(PresenceFacetKind::Builtin(BuiltinFacetKind::LastSeen)) => {
+                self.last_seen = None;
+            }
+            FacetChange::Clear(PresenceFacetKind::Extension(kind)) => {
+                self.remove_extension(&kind);
             }
         }
     }
 
+    fn upsert_extension(
+        &mut self,
+        kind: <Sc::Extension as ExtensionFacet>::Kind,
+        facet: Sc::Extension,
+    ) {
+        if let Some((_, existing)) = self
+            .extensions
+            .iter_mut()
+            .find(|(stored_kind, _)| *stored_kind == kind)
+        {
+            *existing = facet;
+        } else {
+            self.extensions.push((kind, facet));
+        }
+    }
+
+    fn remove_extension(&mut self, kind: &<Sc::Extension as ExtensionFacet>::Kind) {
+        if let Some(index) = self
+            .extensions
+            .iter()
+            .position(|(stored_kind, _)| stored_kind == kind)
+        {
+            self.extensions.remove(index);
+        }
+    }
+
     fn to_snapshot(&self) -> PresenceSnapshot<Sc> {
+        let mut facets = Vec::with_capacity(
+            usize::from(self.availability.is_some())
+                + usize::from(self.activity.is_some())
+                + usize::from(self.last_seen.is_some())
+                + self.extensions.len(),
+        );
+        if let Some(availability) = self.availability {
+            facets.push(PresenceFacet::Builtin(BuiltinFacet::Availability(
+                availability,
+            )));
+        }
+        if let Some(activity) = self.activity {
+            facets.push(PresenceFacet::Builtin(BuiltinFacet::Activity(activity)));
+        }
+        if let Some(last_seen) = self.last_seen {
+            facets.push(PresenceFacet::Builtin(BuiltinFacet::LastSeen(last_seen)));
+        }
+        for (_, ext) in &self.extensions {
+            facets.push(PresenceFacet::Extension(ext.clone()));
+        }
         PresenceSnapshot::new(
             self.key.address.clone(),
             self.key.origin.clone(),
@@ -275,7 +353,7 @@ where
             self.observed_at,
             self.expiry,
         )
-        .with_facets(self.facets.iter().map(|(_, f)| f.clone()).collect())
+        .with_facets(facets)
     }
 }
 
@@ -289,7 +367,7 @@ fn facet_change_kind<E: ExtensionFacet>(change: &FacetChange<E>) -> PresenceFace
 /// Client-side materialized presence mirror driven by [`WireWatchEvent`]s.
 ///
 /// `RemoteReplica` maintains an exact, deterministic copy of the visible
-/// snapshots for one logical `(scope, visibility)` watch stream:
+/// semantic presence state for one logical `(scope, visibility)` watch stream:
 ///
 /// - Tracks a monotonic client subscription `generation`: every
 ///   [`Self::begin_request`] and [`Self::invalidate`] advances the expected
@@ -302,9 +380,20 @@ fn facet_change_kind<E: ExtensionFacet>(change: &FacetChange<E>) -> PresenceFace
 /// - Applies incremental [`WireWatchEvent::Delta`] batches (`Published`,
 ///   `Expired`, `Retracted`, `Hidden`, `Revealed`), handling idempotent
 ///   duplicate redeliveries and partial-overlap retries cleanly.
-/// - Detects server epoch changes, view-token changes, and sequence
-///   discontinuities, clearing stale local state and transitioning to
-///   [`ReplicaState::NeedsResync`].
+/// - Materializes built-in facets in fixed canonical order (`Availability`,
+///   `Activity`, `LastSeen`) ahead of extension facets, matching
+///   `InMemoryStore`, so snapshot equality never depends on heartbeat history.
+/// - Detects server epoch changes, view-token changes, and missing intervening
+///   batches ([`ResyncReason::SequenceDiscontinuity`]), clearing stale local
+///   state and transitioning to [`ReplicaState::NeedsResync`].
+/// - **Liveness fields & heartbeat coalescing:** Because `InMemoryStore`
+///   coalesces liveness-only refreshes (`PublishOutcome::Refreshed`) without
+///   advancing the retained sequence, liveness-only fields (`observed_at`,
+///   `expiry`, and `LastSeen`) on an incremental replica may lag behind the
+///   server (or behind a freshly baselined replica) until a subsequent
+///   recorded update carrying those fields or a fresh baseline arrives.
+///   Semantic state (`visibility`, `Availability`, `Activity`, all extension
+///   facets, and entry membership) always remains exact.
 /// - **Never locally expires entries** via `snapshot.expiry`: expiry remains
 ///   authoritative on the server so coalesced `PublishOutcome::Refreshed`
 ///   heartbeats never cause false client-side evictions.
@@ -539,12 +628,12 @@ where
                     return Ok(ApplyOutcome::DuplicateIgnored);
                 }
 
-                // Discontinuity: an intervening batch was missed.
+                // Discontinuity: an intervening batch was missed in transit.
                 if from.sequence > current.sequence {
-                    let reason = ResyncReason::RetainedGap {
-                        requested_since: current.sequence,
-                        retained_floor: from.sequence,
-                        last_sequence: to.sequence,
+                    let reason = ResyncReason::SequenceDiscontinuity {
+                        expected_sequence: current.sequence,
+                        received_from: from.sequence,
+                        received_to: to.sequence,
                     };
                     self.invalidate(reason);
                     return Ok(ApplyOutcome::ResyncRequired(reason));

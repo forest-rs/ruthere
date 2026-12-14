@@ -760,11 +760,13 @@ where
 /// - `ruthere_wire::watch::RemoteReplica` (`snapshot`, `snapshots`,
 ///   `snapshots_in_context`, `snapshots_for_subject`, `snapshots_for_address`).
 ///
-/// Store-produced snapshots contain at most one materialized facet per
-/// [`PresenceFacetKind`] in deterministic first-insertion order. Use the
-/// typed accessors ([`Self::availability`], [`Self::activity`],
-/// [`Self::last_seen`], [`Self::extension_facets`]) to read facets without
-/// scanning [`Self::facets`] manually.
+/// Store- and replica-produced snapshots contain at most one materialized facet
+/// per [`PresenceFacetKind`], ordered canonically with built-in facets first
+/// ([`Availability`], [`Activity`], `LastSeen`) followed by application-defined
+/// extension facets in deterministic first-insertion order. Use the typed
+/// accessors ([`Self::availability`], [`Self::activity`], [`Self::last_seen`],
+/// [`Self::extension_facets`]) to read facets without scanning [`Self::facets`]
+/// manually.
 pub struct PresenceSnapshot<Sc>
 where
     Sc: PresenceSchema,

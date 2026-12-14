@@ -1566,3 +1566,306 @@ fn delayed_same_generation_baseline_cannot_cancel_pending_policy_change_resync()
         "recovered replica must hold only the 1 authorized entry"
     );
 }
+
+#[test]
+fn synchronized_replicas_materialize_identical_facet_order_across_coalesced_heartbeats() {
+    // Regression test for Must-fix #1: two synchronized replicas observing
+    // different heartbeat histories must materialize identical canonical facet
+    // ordering so `PresenceSnapshot::PartialEq` agrees across replicas and store.
+    let limits = WireLimits::default();
+    let mut host =
+        WatchHost::<TestSchema>::new(1, ClockDomain::MonotonicMillis).with_limits(limits);
+    let scope = WatchScope::Context("room-1".into());
+    let allow_all = by_visibility_label(|_: &Visibility<String>| true);
+
+    // 1. Publish entry with Availability only.
+    let addr = PresenceAddress::new("alice".into(), "room-1".into(), Some(1));
+    assert_eq!(
+        host.try_receive(
+            PresenceUpdate::new(
+                addr.clone(),
+                1_u64,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::At(Timestamp::new(110)),
+            )
+            .set_availability(Availability::Available),
+        ),
+        Ok(PublishOutcome::Recorded(1))
+    );
+
+    // 2. Subscribe replica A (sees [Availability]).
+    let mut replica_a = RemoteReplica::<TestSchema>::new();
+    let sub_a = replica_a.begin_request(&scope);
+    let base_a = host
+        .handle_request(&sub_a, &("a", 1_u64), &allow_all)
+        .unwrap();
+    let _ = replica_a.apply_event(base_a, &limits).unwrap();
+
+    // 3. Publish coalesced heartbeat introducing LastSeen (not sent to replica A).
+    assert_eq!(
+        host.try_receive(
+            PresenceUpdate::new(
+                addr.clone(),
+                1_u64,
+                Visibility::Public,
+                Timestamp::new(20),
+                Expiry::At(Timestamp::new(120)),
+            )
+            .set_last_seen(Timestamp::new(20)),
+        ),
+        Ok(PublishOutcome::Refreshed)
+    );
+
+    // 4. Subscribe replica B (sees [Availability, LastSeen]).
+    let mut replica_b = RemoteReplica::<TestSchema>::new();
+    let sub_b = replica_b.begin_request(&scope);
+    let base_b = host
+        .handle_request(&sub_b, &("b", 1_u64), &allow_all)
+        .unwrap();
+    let _ = replica_b.apply_event(base_b, &limits).unwrap();
+
+    // 5. Publish semantic update adding Activity followed by LastSeen.
+    assert_eq!(
+        host.try_receive(
+            PresenceUpdate::new(
+                addr,
+                1_u64,
+                Visibility::Public,
+                Timestamp::new(30),
+                Expiry::At(Timestamp::new(130)),
+            )
+            .set_activity(Activity::Editing)
+            .set_last_seen(Timestamp::new(30)),
+        ),
+        Ok(PublishOutcome::Recorded(2))
+    );
+
+    // 6. Synchronize both replicas to seq #2.
+    let delta_a = host
+        .poll(
+            replica_a.generation(),
+            &scope,
+            &("a", 1_u64),
+            &allow_all,
+            replica_a.position().unwrap(),
+        )
+        .unwrap();
+    let delta_b = host
+        .poll(
+            replica_b.generation(),
+            &scope,
+            &("b", 1_u64),
+            &allow_all,
+            replica_b.position().unwrap(),
+        )
+        .unwrap();
+    let _ = replica_a.apply_event(delta_a, &limits).unwrap();
+    let _ = replica_b.apply_event(delta_b, &limits).unwrap();
+
+    let store_snaps = host.server().store().snapshots_in_context(&"room-1".into());
+    assert_eq!(
+        replica_a.snapshots(),
+        replica_b.snapshots(),
+        "synchronized replicas must have equal snapshots regardless of heartbeat history"
+    );
+    assert_eq!(
+        replica_a.snapshots(),
+        store_snaps,
+        "both replicas must match authoritative store snapshot ordering"
+    );
+}
+
+#[test]
+fn missed_delta_batch_reports_sequence_discontinuity_not_invented_retained_gap() {
+    // Regression test for Must-fix #2: dropping a batch in transit must emit
+    // `ResyncReason::SequenceDiscontinuity` with exact local/received positions
+    // rather than fabricating server `retained_floor` / `last_sequence` fields.
+    let limits = WireLimits {
+        max_changes_per_batch: 1,
+        ..WireLimits::default()
+    };
+    let mut host =
+        WatchHost::<TestSchema>::new(7, ClockDomain::MonotonicMillis).with_limits(limits);
+    let scope = WatchScope::Context("room-1".into());
+    let view_key = ("bob", 1_u64);
+    let allow_all = by_visibility_label(|_: &Visibility<String>| true);
+
+    let mut replica = RemoteReplica::<TestSchema>::new();
+    let sub = replica.begin_request(&scope);
+    let base = host.handle_request(&sub, &view_key, &allow_all).unwrap();
+    let _ = replica.apply_event(base, &limits).unwrap();
+    let pos0 = replica.position().unwrap();
+    assert_eq!(pos0.sequence, 0);
+
+    // Publish 3 updates without compacting anything (retained_floor == 0, last == 3).
+    for i in 1..=3_u64 {
+        let _ = host
+            .try_receive(
+                PresenceUpdate::new(
+                    PresenceAddress::new("alice".into(), "room-1".into(), Some(i)),
+                    1_u64,
+                    Visibility::Public,
+                    Timestamp::new(i * 10),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Editing),
+            )
+            .unwrap();
+    }
+    assert_eq!(host.server().retained_floor_sequence(), 0);
+    assert_eq!(host.server().last_sequence(), 3);
+
+    // Poll batch 0->1 (dropped in transit) and batch 1->2 (delivered to replica).
+    let batch1 = host
+        .poll(replica.generation(), &scope, &view_key, &allow_all, pos0)
+        .unwrap();
+    let pos1 = match batch1 {
+        WireWatchEvent::Delta(ref b) => b.to,
+        other => panic!("expected Delta 0->1, got {other:?}"),
+    };
+    let batch2 = host
+        .poll(replica.generation(), &scope, &view_key, &allow_all, pos1)
+        .unwrap();
+
+    // Replica at sequence 0 receives batch 1->2 -> must report SequenceDiscontinuity.
+    assert_eq!(
+        replica.apply_event(batch2, &limits),
+        Ok(ApplyOutcome::ResyncRequired(
+            ResyncReason::SequenceDiscontinuity {
+                expected_sequence: 0,
+                received_from: 1,
+                received_to: 2,
+            }
+        )),
+        "missed batch must report SequenceDiscontinuity, not fabricated server RetainedGap"
+    );
+
+    // Recovery via fresh Subscribe succeeds cleanly.
+    let resub = replica.begin_request(&scope);
+    let rebuilt = host.handle_request(&resub, &view_key, &allow_all).unwrap();
+    assert_eq!(
+        replica.apply_event(rebuilt, &limits),
+        Ok(ApplyOutcome::BaselineApplied {
+            position: host.position_for(&view_key, &scope),
+            snapshot_count: 3,
+        })
+    );
+}
+
+#[test]
+fn watch_host_try_receive_prevents_unresynchronizable_store_state() {
+    // Regression test for Should-fix #3: `WatchHost::try_receive` rejects
+    // updates whose resulting materialized state would violate `WireLimits`.
+    let limits = WireLimits {
+        max_facets_per_snapshot: 1,
+        max_snapshots_per_baseline: 2,
+        max_changes_per_update: 2,
+        ..WireLimits::default()
+    };
+    let mut host =
+        WatchHost::<TestSchema>::new(1, ClockDomain::MonotonicMillis).with_limits(limits);
+    let scope = WatchScope::All;
+    let view_key = ("viewer", 1_u64);
+    let allow_all = by_visibility_label(|_: &Visibility<String>| true);
+
+    let addr1 = PresenceAddress::new("alice".into(), "room-1".into(), Some(1));
+    assert_eq!(
+        host.try_receive(
+            PresenceUpdate::new(
+                addr1.clone(),
+                1_u64,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_availability(Availability::Available),
+        ),
+        Ok(PublishOutcome::Recorded(1))
+    );
+
+    // Adding a second distinct facet would make materialized facets = 2 > 1.
+    assert_eq!(
+        host.try_receive(
+            PresenceUpdate::new(
+                addr1.clone(),
+                1_u64,
+                Visibility::Public,
+                Timestamp::new(20),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Editing),
+        ),
+        Err(WireError::LimitExceeded {
+            kind: WireLimitKind::FacetsPerSnapshot,
+            actual: 2,
+            max: 1,
+        }),
+        "second facet on same entry must be rejected before mutating store"
+    );
+
+    // Replacing by clearing Availability and setting Activity in one update
+    // keeps final materialized facet count at 1 and succeeds.
+    assert_eq!(
+        host.try_receive(
+            PresenceUpdate::new(
+                addr1.clone(),
+                1_u64,
+                Visibility::Public,
+                Timestamp::new(25),
+                Expiry::Never,
+            )
+            .clear_availability()
+            .set_activity(Activity::Editing),
+        ),
+        Ok(PublishOutcome::Recorded(2))
+    );
+
+    // Stale update is ignored cleanly without tripping facet count limits.
+    assert_eq!(
+        host.try_receive(
+            PresenceUpdate::new(
+                addr1,
+                1_u64,
+                Visibility::Public,
+                Timestamp::new(5),
+                Expiry::Never,
+            )
+            .set_availability(Availability::Busy),
+        ),
+        Ok(PublishOutcome::IgnoredStale)
+    );
+
+    // Second distinct entry fits within max_snapshots_per_baseline = 2; third is rejected.
+    assert_eq!(
+        host.try_receive(PresenceUpdate::new(
+            PresenceAddress::new("bob".into(), "room-1".into(), Some(2)),
+            2_u64,
+            Visibility::Public,
+            Timestamp::new(30),
+            Expiry::Never,
+        )),
+        Ok(PublishOutcome::Recorded(3))
+    );
+    assert_eq!(
+        host.try_receive(PresenceUpdate::new(
+            PresenceAddress::new("carol".into(), "room-1".into(), Some(3)),
+            3_u64,
+            Visibility::Public,
+            Timestamp::new(35),
+            Expiry::Never,
+        )),
+        Err(WireError::LimitExceeded {
+            kind: WireLimitKind::SnapshotsPerBaseline,
+            actual: 3,
+            max: 2,
+        }),
+        "third entry must be rejected when max_snapshots_per_baseline = 2"
+    );
+
+    // Fresh baseline capture MUST succeed cleanly under identical limits.
+    let baseline = host
+        .baseline(1, &scope, &view_key, &allow_all)
+        .expect("all admitted state must remain representable in a fresh baseline");
+    assert_eq!(baseline.snapshots.len(), 2);
+}

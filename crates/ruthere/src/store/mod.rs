@@ -34,9 +34,9 @@ use projection::{
 };
 pub use retained::{RetainedGap, RetainedResult, RetainedStatus};
 use ruthere_core::{
-    BuiltinFacet, Expiry, ExtensionFacet, FacetChange, PresenceAddress, PresenceFacet,
-    PresenceFacetKind, PresenceSchema, PresenceSnapshot, PresenceUpdate, SchemaAddress, Timestamp,
-    Visibility,
+    Activity, Availability, BuiltinFacet, BuiltinFacetKind, Expiry, ExtensionFacet, FacetChange,
+    PresenceAddress, PresenceFacet, PresenceFacetKind, PresenceSchema, PresenceSnapshot,
+    PresenceUpdate, SchemaAddress, Timestamp, Visibility,
 };
 pub use scope::{SchemaWatchScope, WatchScope};
 pub use stats::StoreStats;
@@ -146,9 +146,14 @@ where
     /// Store sequence of the most recent recorded semantic change on this
     /// entry (untouched by coalesced liveness refreshes).
     last_recorded_sequence: u64,
-    /// Stored in deterministic first-insertion order so snapshot equality and
-    /// materialization order never drift across resizes or coalesced updates.
-    facets: Vec<(PresenceFacetKind<E::Kind>, PresenceFacet<E>)>,
+    availability: Option<Availability>,
+    activity: Option<Activity>,
+    last_seen: Option<Timestamp>,
+    /// Extension facets stored in deterministic first-insertion order; built-in
+    /// facets are materialized in fixed canonical order (`Availability`,
+    /// `Activity`, `LastSeen`) ahead of extensions so heartbeat history never
+    /// perturbs snapshot equality across replicas.
+    extensions: Vec<(E::Kind, E)>,
 }
 
 impl<V, E> SnapshotState<V, E>
@@ -167,41 +172,52 @@ where
             observed_at,
             expiry,
             last_recorded_sequence: recorded_sequence,
-            facets: Vec::new(),
+            availability: None,
+            activity: None,
+            last_seen: None,
+            extensions: Vec::new(),
         }
     }
 
-    fn facet(&self, kind: &PresenceFacetKind<E::Kind>) -> Option<&PresenceFacet<E>> {
-        self.facets
+    fn extension(&self, kind: &E::Kind) -> Option<&E> {
+        self.extensions
             .iter()
             .find_map(|(stored_kind, facet)| (stored_kind == kind).then_some(facet))
     }
 
     fn contains_facet(&self, kind: &PresenceFacetKind<E::Kind>) -> bool {
-        self.facets
-            .iter()
-            .any(|(stored_kind, _)| stored_kind == kind)
+        match kind {
+            PresenceFacetKind::Builtin(BuiltinFacetKind::Availability) => {
+                self.availability.is_some()
+            }
+            PresenceFacetKind::Builtin(BuiltinFacetKind::Activity) => self.activity.is_some(),
+            PresenceFacetKind::Builtin(BuiltinFacetKind::LastSeen) => self.last_seen.is_some(),
+            PresenceFacetKind::Extension(ext_kind) => self
+                .extensions
+                .iter()
+                .any(|(stored_kind, _)| stored_kind == ext_kind),
+        }
     }
 
-    fn upsert_facet(&mut self, kind: PresenceFacetKind<E::Kind>, facet: PresenceFacet<E>) {
+    fn upsert_extension(&mut self, kind: E::Kind, facet: E) {
         if let Some((_, existing)) = self
-            .facets
+            .extensions
             .iter_mut()
             .find(|(stored_kind, _)| *stored_kind == kind)
         {
             *existing = facet;
         } else {
-            self.facets.push((kind, facet));
+            self.extensions.push((kind, facet));
         }
     }
 
-    fn remove_facet(&mut self, kind: &PresenceFacetKind<E::Kind>) {
+    fn remove_extension(&mut self, kind: &E::Kind) {
         if let Some(index) = self
-            .facets
+            .extensions
             .iter()
             .position(|(stored_kind, _)| stored_kind == kind)
         {
-            self.facets.remove(index);
+            self.extensions.remove(index);
         }
     }
 
@@ -233,9 +249,15 @@ where
     fn is_semantic_change(&self, change: &FacetChange<E>) -> bool {
         match change {
             FacetChange::Set(PresenceFacet::Builtin(BuiltinFacet::LastSeen(..))) => false,
-            FacetChange::Set(facet) => {
+            FacetChange::Set(PresenceFacet::Builtin(BuiltinFacet::Availability(value))) => {
+                self.availability != Some(*value)
+            }
+            FacetChange::Set(PresenceFacet::Builtin(BuiltinFacet::Activity(value))) => {
+                self.activity != Some(*value)
+            }
+            FacetChange::Set(PresenceFacet::Extension(facet)) => {
                 let kind = facet.kind();
-                self.facet(&kind) != Some(facet)
+                self.extension(&kind) != Some(facet)
             }
             FacetChange::Clear(kind) => self.contains_facet(kind),
         }
@@ -264,12 +286,13 @@ where
     ) {
         // Resolve the final LastSeen Set before mutating stored fields so a
         // panicking ExtensionFacet::kind() leaves the entry untouched.
-        let last_seen_kind = PresenceFacetKind::Builtin(ruthere_core::BuiltinFacetKind::LastSeen);
+        let last_seen_kind = PresenceFacetKind::Builtin(BuiltinFacetKind::LastSeen);
         let mut final_last_seen = None;
         for change in changes.into_iter().rev() {
             if facet_change_kind(&change) == last_seen_kind {
-                if let FacetChange::Set(facet) = change {
-                    final_last_seen = Some(facet);
+                if let FacetChange::Set(PresenceFacet::Builtin(BuiltinFacet::LastSeen(ts))) = change
+                {
+                    final_last_seen = Some(ts);
                 }
                 break;
             }
@@ -277,8 +300,8 @@ where
 
         self.observed_at = observed_at;
         self.expiry = expiry;
-        if let Some(facet) = final_last_seen {
-            self.upsert_facet(last_seen_kind, facet);
+        if let Some(ts) = final_last_seen {
+            self.last_seen = Some(ts);
         }
     }
 
@@ -307,12 +330,30 @@ where
 
     fn apply_single_change(&mut self, change: FacetChange<E>) {
         match change {
-            FacetChange::Set(facet) => {
-                let kind = facet.kind();
-                self.upsert_facet(kind, facet);
+            FacetChange::Set(PresenceFacet::Builtin(BuiltinFacet::Availability(value))) => {
+                self.availability = Some(value);
             }
-            FacetChange::Clear(kind) => {
-                self.remove_facet(&kind);
+            FacetChange::Set(PresenceFacet::Builtin(BuiltinFacet::Activity(value))) => {
+                self.activity = Some(value);
+            }
+            FacetChange::Set(PresenceFacet::Builtin(BuiltinFacet::LastSeen(value))) => {
+                self.last_seen = Some(value);
+            }
+            FacetChange::Set(PresenceFacet::Extension(facet)) => {
+                let kind = facet.kind();
+                self.upsert_extension(kind, facet);
+            }
+            FacetChange::Clear(PresenceFacetKind::Builtin(BuiltinFacetKind::Availability)) => {
+                self.availability = None;
+            }
+            FacetChange::Clear(PresenceFacetKind::Builtin(BuiltinFacetKind::Activity)) => {
+                self.activity = None;
+            }
+            FacetChange::Clear(PresenceFacetKind::Builtin(BuiltinFacetKind::LastSeen)) => {
+                self.last_seen = None;
+            }
+            FacetChange::Clear(PresenceFacetKind::Extension(kind)) => {
+                self.remove_extension(&kind);
             }
         }
     }
@@ -653,7 +694,7 @@ where
         sequence: u64,
         scope: &SchemaWatchScope<Sc>,
     ) -> RetainedStatus {
-        if sequence < self.retained_floor_sequence {
+        if sequence < self.retained_floor_sequence || sequence > self.last_sequence() {
             return self.retained_status_for(sequence, false);
         }
         let start = self.first_change_index_after(sequence);
@@ -685,7 +726,7 @@ where
     where
         P: VisibilityPolicy<Sc>,
     {
-        if sequence < self.retained_floor_sequence {
+        if sequence < self.retained_floor_sequence || sequence > self.last_sequence() {
             return self.retained_status_for(sequence, false);
         }
         let start = self.first_change_index_after(sequence);
@@ -1640,7 +1681,7 @@ where
     }
 
     fn ensure_retained_since(&self, since: u64) -> RetainedResult<()> {
-        if since < self.retained_floor_sequence {
+        if since < self.retained_floor_sequence || since > self.last_sequence() {
             Err(RetainedGap::new(
                 since,
                 self.retained_floor_sequence,
@@ -1652,7 +1693,7 @@ where
     }
 
     fn retained_status_for(&self, sequence: u64, has_pending: bool) -> RetainedStatus {
-        if sequence < self.retained_floor_sequence {
+        if sequence < self.retained_floor_sequence || sequence > self.last_sequence() {
             RetainedStatus::Gap(RetainedGap::new(
                 sequence,
                 self.retained_floor_sequence,
@@ -1683,6 +1724,27 @@ fn materialize_snapshot<Sc>(
 where
     Sc: PresenceSchema,
 {
+    let mut facets = Vec::with_capacity(
+        usize::from(state.availability.is_some())
+            + usize::from(state.activity.is_some())
+            + usize::from(state.last_seen.is_some())
+            + state.extensions.len(),
+    );
+    if let Some(availability) = state.availability {
+        facets.push(PresenceFacet::Builtin(BuiltinFacet::Availability(
+            availability,
+        )));
+    }
+    if let Some(activity) = state.activity {
+        facets.push(PresenceFacet::Builtin(BuiltinFacet::Activity(activity)));
+    }
+    if let Some(last_seen) = state.last_seen {
+        facets.push(PresenceFacet::Builtin(BuiltinFacet::LastSeen(last_seen)));
+    }
+    for (_, facet) in &state.extensions {
+        facets.push(PresenceFacet::Extension(facet.clone()));
+    }
+
     PresenceSnapshot::new(
         key.address.clone(),
         key.origin.clone(),
@@ -1690,13 +1752,7 @@ where
         state.observed_at,
         state.expiry,
     )
-    .with_facets(
-        state
-            .facets
-            .iter()
-            .map(|(_, facet)| facet.clone())
-            .collect(),
-    )
+    .with_facets(facets)
 }
 
 fn insert_bucket<K>(index: &mut HashMap<K, BTreeSet<u64>>, key: K, entry_id: u64)
@@ -4529,5 +4585,75 @@ mod tests {
             100,
             "bounded catch-up with batch size 1 must evaluate visibility linearly (100, not 5,050)"
         );
+    }
+
+    #[test]
+    fn cursor_ahead_of_store_tail_surfaces_retained_gap_instead_of_up_to_date() {
+        let mut store = InMemoryStore::<UnitSchema>::new();
+        let _ = store.publish(PresenceUpdate::new(
+            PresenceAddress::new(1_u64, 10_u64, Some(1)),
+            100,
+            Visibility::Public,
+            Timestamp::new(1),
+            Expiry::Never,
+        ));
+        assert_eq!(store.last_sequence(), 1);
+
+        let public_only =
+            by_visibility_label(|vis: &Visibility<()>| matches!(vis, Visibility::Public));
+        let scope = WatchScope::Context(10);
+        let expected_gap = super::RetainedGap::new(4, 0, 1);
+
+        let mut cursor = WatcherCursor::from_sequence(4);
+        assert_eq!(cursor.status(&store), RetainedStatus::Gap(expected_gap));
+        assert_eq!(
+            cursor.status_scoped(&store, &scope),
+            RetainedStatus::Gap(expected_gap)
+        );
+        assert_eq!(
+            cursor.status_visible(&store, &public_only),
+            RetainedStatus::Gap(expected_gap)
+        );
+        assert_eq!(
+            cursor.status_visible_scoped(&store, &scope, &public_only),
+            RetainedStatus::Gap(expected_gap)
+        );
+
+        assert_eq!(cursor.poll(&store), Err(expected_gap));
+        assert_eq!(cursor.poll_visible(&store, &public_only), Err(expected_gap));
+        assert_eq!(cursor.poll_scoped(&store, &scope), Err(expected_gap));
+        assert_eq!(
+            cursor.poll_visible_scoped(&store, &scope, &public_only),
+            Err(expected_gap)
+        );
+        assert_eq!(
+            cursor.poll_visible_scoped_bounded(&store, &scope, &public_only, 8),
+            Err(expected_gap)
+        );
+        assert_eq!(
+            cursor.sequence(),
+            4,
+            "failed gap poll must leave cursor unchanged until caller rebuilds baseline"
+        );
+
+        // Rebuild from materialized baseline and reset cursor to store tail.
+        let baseline = store.snapshots_in_scope_visible(&scope, &public_only);
+        assert_eq!(baseline.len(), 1);
+        cursor.reset_to(store.last_sequence());
+        assert_eq!(cursor.status(&store), RetainedStatus::UpToDate);
+
+        // Subsequent publication at seq #2 is observed cleanly (never silently skipped).
+        let _ = store.publish(PresenceUpdate::new(
+            PresenceAddress::new(2_u64, 10_u64, Some(2)),
+            101,
+            Visibility::Public,
+            Timestamp::new(2),
+            Expiry::Never,
+        ));
+        let changes = cursor
+            .poll_visible_scoped(&store, &scope, &public_only)
+            .expect("reset cursor must observe next publication");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].sequence, 2);
     }
 }

@@ -110,8 +110,8 @@
 //!     ApplyOutcome::BaselineApplied { snapshot_count: 0, .. }
 //! ));
 //!
-//! // Server receives an update and polls an incremental delta for the watcher.
-//! host.receive(
+//! // Server receives an update (validated against WireLimits) and polls a delta.
+//! host.try_receive(
 //!     PresenceUpdate::new(
 //!         PresenceAddress::new(
 //!             String::from("alice"),
@@ -125,7 +125,8 @@
 //!     )
 //!     .set_availability(Availability::Available)
 //!     .set_activity(Activity::Editing),
-//! );
+//! )
+//! .unwrap();
 //! let pos = replica.position().unwrap();
 //! let delta = host
 //!     .poll(replica.generation(), &scope, &observer_view, &public_only, pos)

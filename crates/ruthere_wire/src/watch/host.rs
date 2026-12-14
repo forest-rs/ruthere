@@ -4,18 +4,21 @@
 use core::fmt::{self, Debug};
 use core::hash::{BuildHasher, Hash, Hasher};
 
-use hashbrown::DefaultHashBuilder;
+use hashbrown::{DefaultHashBuilder, HashSet};
 use ruthere::{
-    PresenceServer, PublishOutcome, SchemaEntryKey, SchemaWatchScope, StoreStats, VisibilityPolicy,
-    WatchScope,
+    PresenceEntryKey, PresenceServer, PublishOutcome, SchemaEntryKey, SchemaWatchScope, StoreStats,
+    VisibilityPolicy, WatchScope,
 };
-use ruthere_core::{PresenceSchema, PresenceUpdate, Timestamp};
+use ruthere_core::{
+    ExtensionFacet, FacetChange, PresenceFacet, PresenceFacetKind, PresenceSchema, PresenceUpdate,
+    Timestamp,
+};
 
 use crate::v1::{
     ResyncReason, ViewToken, WatchPosition, WireBaseline, WireDeltaBatch, WireWatchEvent,
     WireWatchRequest,
 };
-use crate::{ClockDomain, WireError, WireLimits};
+use crate::{ClockDomain, WireError, WireLimitKind, WireLimits};
 
 /// Server-side watch coordinator wrapping a [`PresenceServer`] with an explicit
 /// restart epoch, [`ClockDomain`], view-token derivation, and [`WireLimits`].
@@ -37,6 +40,18 @@ use crate::{ClockDomain, WireError, WireLimits};
 /// view_token)` cursor identity. Applications needing shared access across
 /// tasks should wrap `WatchHost` in synchronization primitives; an intentional
 /// independent fork must allocate a fresh `epoch`.
+///
+/// # Admission and `WireLimits`
+///
+/// Use [`Self::try_receive`] when accepting updates into a `WatchHost` with
+/// finite [`WireLimits`]. Unlike the unchecked [`Self::receive`],
+/// [`Self::try_receive`] validates incoming updates against
+/// `max_changes_per_update`, the entry's resulting materialized
+/// `max_facets_per_snapshot`, and `max_snapshots_per_baseline` before mutating
+/// the store, ensuring no accepted update can leave state that subsequently
+/// fails [`Self::baseline`] or [`Self::poll`]. Applications enforcing
+/// transport-specific encoded byte-frame ceilings or per-room summary caps
+/// should layer those additional admission checks above `try_receive`.
 pub struct WatchHost<Sc>
 where
     Sc: PresenceSchema,
@@ -152,9 +167,89 @@ where
         self.server
     }
 
-    /// Receives one presence update into the underlying server.
+    /// Validates `update` structurally against this host's [`WireLimits`]
+    /// (`max_changes_per_update`, the entry's resulting materialized
+    /// `max_facets_per_snapshot`, and `max_snapshots_per_baseline`) before
+    /// applying it to the underlying server.
+    ///
+    /// Prefer `try_receive` over [`Self::receive`] whenever `self.limits`
+    /// imposes finite bounds so an accepted update can never leave the store
+    /// in a state that fails subsequent [`Self::baseline`] or [`Self::poll`]
+    /// calls. Returns `Err(WireError::LimitExceeded { .. })` without mutating
+    /// store state when a structural limit would be violated.
+    pub fn try_receive(&mut self, update: PresenceUpdate<Sc>) -> Result<PublishOutcome, WireError> {
+        self.validate_incoming(&update)?;
+        Ok(self.server.receive(update))
+    }
+
+    /// Receives one presence update directly into the underlying server
+    /// without validating against [`Self::limits`].
+    ///
+    /// Prefer [`Self::try_receive`] unless you enforce your own admission
+    /// checks (such as encoded byte-frame budgets alongside structural
+    /// `WireLimits`) before calling `receive`.
     pub fn receive(&mut self, update: PresenceUpdate<Sc>) -> PublishOutcome {
         self.server.receive(update)
+    }
+
+    fn validate_incoming(&self, update: &PresenceUpdate<Sc>) -> Result<(), WireError> {
+        self.limits.check(
+            WireLimitKind::ChangesPerUpdate,
+            update.changes.len(),
+            self.limits.max_changes_per_update,
+        )?;
+
+        let key = PresenceEntryKey::new(update.address.clone(), update.origin.clone());
+        let existing = self.server.store().snapshot(&key);
+
+        if let Some(existing) = existing {
+            if update.observed_at < existing.observed_at {
+                // Stale updates are ignored without mutating materialized state.
+                return Ok(());
+            }
+            let mut kinds: HashSet<PresenceFacetKind<<Sc::Extension as ExtensionFacet>::Kind>> =
+                existing.facets.iter().map(PresenceFacet::kind).collect();
+            for change in &update.changes {
+                match change {
+                    FacetChange::Set(facet) => {
+                        kinds.insert(facet.kind());
+                    }
+                    FacetChange::Clear(kind) => {
+                        kinds.remove(kind);
+                    }
+                }
+            }
+            self.limits.check(
+                WireLimitKind::FacetsPerSnapshot,
+                kinds.len(),
+                self.limits.max_facets_per_snapshot,
+            )?;
+        } else {
+            self.limits.check(
+                WireLimitKind::SnapshotsPerBaseline,
+                self.server.len().saturating_add(1),
+                self.limits.max_snapshots_per_baseline,
+            )?;
+            let mut kinds: HashSet<PresenceFacetKind<<Sc::Extension as ExtensionFacet>::Kind>> =
+                HashSet::with_capacity(update.changes.len());
+            for change in &update.changes {
+                match change {
+                    FacetChange::Set(facet) => {
+                        kinds.insert(facet.kind());
+                    }
+                    FacetChange::Clear(kind) => {
+                        kinds.remove(kind);
+                    }
+                }
+            }
+            self.limits.check(
+                WireLimitKind::FacetsPerSnapshot,
+                kinds.len(),
+                self.limits.max_facets_per_snapshot,
+            )?;
+        }
+
+        Ok(())
     }
 
     /// Explicitly retracts one stored entry before expiry.

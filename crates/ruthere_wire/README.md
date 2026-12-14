@@ -58,7 +58,7 @@ assert!(matches!(
     ApplyOutcome::BaselineApplied { snapshot_count: 0, .. }
 ));
 
-host.receive(
+host.try_receive(
     PresenceUpdate::new(
         PresenceAddress::new(
             String::from("alice"),
@@ -71,7 +71,8 @@ host.receive(
         Expiry::At(Timestamp::new(60_100)),
     )
     .set_activity(Activity::Editing),
-);
+)
+.unwrap();
 let delta = host
     .poll(replica.generation(), &scope, &view, &policy, replica.position().unwrap())
     .unwrap();
