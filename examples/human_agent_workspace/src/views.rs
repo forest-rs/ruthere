@@ -14,8 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ruthere_core::{Activity, PresenceSnapshot, Timestamp};
-use ruthere_store::{InMemoryStore, VisibilityPolicy};
+use ruthere::{Activity, InMemoryStore, PresenceSnapshot, Timestamp, VisibilityPolicy};
 
 use crate::schema::{
     AttentionState, ContextId, Origin, Resource, Subject, WorkspaceSchema, attention_state,
@@ -211,7 +210,7 @@ pub(crate) struct StallAlert {
 /// Cross-checks `AgentSelf` claims against `Supervisor` ground truth across
 /// `contexts` at time `now`.
 ///
-/// Snapshots whose [`ruthere_core::Expiry`] has already elapsed by `now` are
+/// Snapshots whose [`ruthere::Expiry`] has already elapsed by `now` are
 /// excluded even if [`InMemoryStore::expire`] has not been run yet.
 ///
 /// Flags agents when:

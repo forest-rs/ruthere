@@ -10,13 +10,11 @@ use std::{
     ops::BitOr,
 };
 
-use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
-use ruthere_core::{
-    Activity, Availability, Expiry, Never, PresenceAddress, PresenceSchema, Timestamp, Visibility,
-};
-use ruthere_store::{
-    InMemoryStore, PresenceEntryKey, RetainedChanges, RetainedGap, StoreChange, StoreChangeKind,
-    SubjectPresenceSummary, by_visibility_label,
+use ruthere::{
+    Activity, Availability, Expiry, ExpiryPolicy, InMemoryStore, Never, PresenceAddress,
+    PresenceBeacon, PresenceEntryKey, PresenceSchema, PresenceSnapshot, RetainedChanges,
+    RetainedGap, StoreChange, StoreChangeKind, SubjectPresenceSummary, Timestamp, Visibility,
+    by_visibility_label,
 };
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -44,7 +42,7 @@ impl PresenceSchema for DocSchema {
 
 type Store = InMemoryStore<DocSchema>;
 type ChangeBatch = RetainedChanges<DocSchema>;
-type Snapshot = ruthere_core::PresenceSnapshot<DocSchema>;
+type Snapshot = PresenceSnapshot<DocSchema>;
 type Summary = SubjectPresenceSummary<DocSchema>;
 
 const COLOR_BLUE: u8 = 34;

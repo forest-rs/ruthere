@@ -1,17 +1,13 @@
 // Copyright 2026 the ruthere Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-#![no_std]
-
 //! In-memory runtime store for `ruthere` presence updates.
 //!
-//! `ruthere_store` owns sequencing, reduction, and expiry for a local store.
+//! `store` owns sequencing, reduction, and expiry for a local store.
 //! It also provides local watcher cursors over the retained change log without
 //! taking ownership of push delivery, watcher identity, or transport
 //! integration. Per-resource, per-origin snapshots remain the canonical stored
 //! truth; subject summaries are derived projections over those snapshots.
-
-extern crate alloc;
 
 use alloc::{
     collections::{BTreeSet, VecDeque},
@@ -104,7 +100,7 @@ impl PublishOutcome {
 
 /// A fully qualified key for one stored presence entry.
 ///
-/// `ruthere_store` stores state per addressed scope and origin so concurrent
+/// `InMemoryStore` stores state per addressed scope and origin so concurrent
 /// publishers do not overwrite one another accidentally.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PresenceEntryKey<S, C, R, I> {

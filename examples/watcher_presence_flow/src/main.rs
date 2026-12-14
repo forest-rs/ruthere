@@ -10,16 +10,12 @@ use std::{
     ops::BitOr,
 };
 
-use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
-use ruthere_core::{
-    Activity, Availability, BuiltinFacet, FacetChange, Never, PresenceAddress, PresenceFacet,
-    PresenceSchema, Timestamp, Visibility,
+use ruthere::{
+    Activity, Availability, BuiltinFacet, BuiltinFacetKind, ExpiryPolicy, FacetChange, Never,
+    PresenceAddress, PresenceBeacon, PresenceFacet, PresenceFacetKind, PresenceSchema,
+    PresenceServer, RetainedGap, StoreChange, StoreChangeKind, SubjectPresenceSummary, Timestamp,
+    Visibility, VisibilityPolicy, WatcherCursor, by_visibility_label,
 };
-use ruthere_server::{
-    PresenceServer, StoreChange, StoreChangeKind, VisibilityPolicy, WatcherCursor,
-    by_visibility_label,
-};
-use ruthere_store::RetainedGap;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct SubjectId(&'static str);
@@ -45,7 +41,7 @@ impl PresenceSchema for DocSchema {
 }
 
 type Server = PresenceServer<DocSchema>;
-type SummaryView = ruthere_store::SubjectPresenceSummary<DocSchema>;
+type SummaryView = SubjectPresenceSummary<DocSchema>;
 type Change = StoreChange<DocSchema>;
 
 const COLOR_BLUE: u8 = 34;
@@ -516,18 +512,12 @@ fn describe_changes(changes: &[FacetChange<Never>]) -> String {
     description
 }
 
-fn clear_kind_label(kind: &ruthere_core::PresenceFacetKind<Never>) -> &'static str {
+fn clear_kind_label(kind: &PresenceFacetKind<Never>) -> &'static str {
     match kind {
-        ruthere_core::PresenceFacetKind::Builtin(ruthere_core::BuiltinFacetKind::Availability) => {
-            "availability"
-        }
-        ruthere_core::PresenceFacetKind::Builtin(ruthere_core::BuiltinFacetKind::Activity) => {
-            "activity"
-        }
-        ruthere_core::PresenceFacetKind::Builtin(ruthere_core::BuiltinFacetKind::LastSeen) => {
-            "last_seen"
-        }
-        ruthere_core::PresenceFacetKind::Extension(_) => "extension",
+        PresenceFacetKind::Builtin(BuiltinFacetKind::Availability) => "availability",
+        PresenceFacetKind::Builtin(BuiltinFacetKind::Activity) => "activity",
+        PresenceFacetKind::Builtin(BuiltinFacetKind::LastSeen) => "last_seen",
+        PresenceFacetKind::Extension(_) => "extension",
     }
 }
 

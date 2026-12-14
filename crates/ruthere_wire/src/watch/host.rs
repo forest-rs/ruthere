@@ -5,16 +5,17 @@ use core::fmt::{self, Debug};
 use core::hash::{BuildHasher, Hash, Hasher};
 
 use hashbrown::DefaultHashBuilder;
-use ruthere_core::{PresenceSchema, PresenceUpdate, Timestamp};
-use ruthere_server::{
+use ruthere::{
     PresenceServer, PublishOutcome, SchemaEntryKey, SchemaWatchScope, StoreStats, VisibilityPolicy,
     WatchScope,
 };
-use ruthere_wire::v1::{
+use ruthere_core::{PresenceSchema, PresenceUpdate, Timestamp};
+
+use crate::v1::{
     ResyncReason, ViewToken, WatchPosition, WireBaseline, WireDeltaBatch, WireWatchEvent,
     WireWatchRequest,
 };
-use ruthere_wire::{ClockDomain, WireError, WireLimits};
+use crate::{ClockDomain, WireError, WireLimits};
 
 /// Server-side watch coordinator wrapping a [`PresenceServer`] with an explicit
 /// restart epoch, [`ClockDomain`], view-token derivation, and [`WireLimits`].

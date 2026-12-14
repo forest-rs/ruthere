@@ -4,19 +4,19 @@
 use core::fmt::{self, Debug};
 use core::future::Future;
 
+use ruthere::SchemaWatchScope;
 use ruthere_core::PresenceSchema;
-use ruthere_store::SchemaWatchScope;
-use ruthere_wire::WireLimits;
-use ruthere_wire::v1::{ResyncReason, WatchPosition, WireWatchEvent, WireWatchRequest};
 
-use crate::{ApplyOutcome, RemoteReplica, ReplicaError};
+use super::{ApplyOutcome, RemoteReplica, ReplicaError};
+use crate::WireLimits;
+use crate::v1::{ResyncReason, WatchPosition, WireWatchEvent, WireWatchRequest};
 
 /// Runtime-agnostic async transport seam for a presence watch stream.
 ///
 /// Concrete transports (WebTransport, `WebSocket`, gRPC, in-memory channels,
 /// or WASM browser sockets) implement these two methods to drive
 /// [`AsyncWatcher`] without pulling any async runtime dependency into
-/// `ruthere_watch`.
+/// `ruthere_wire`.
 ///
 /// # Delivery Ordering Contract
 ///

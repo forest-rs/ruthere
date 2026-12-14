@@ -1,30 +1,24 @@
 // Copyright 2026 the ruthere Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-#![no_std]
-
 //! Process-local server seam for `ruthere`.
 //!
-//! `ruthere_server` receives presence updates, manages expiry against an
-//! internal store, and provides watcher polling helpers. It intentionally does
-//! not own transport, authentication, or push delivery.
+//! `server` receives presence updates, manages expiry against an internal
+//! store, and provides watcher polling helpers. It intentionally does not own
+//! transport, authentication, or push delivery.
 //!
-//! The crate also exposes narrow `PresenceIngress` and `PresenceWatch`
+//! The module also exposes narrow `PresenceIngress` and `PresenceWatch`
 //! contracts for runtimes that want the current server seam without depending
 //! on the concrete `PresenceServer` type directly.
-
-extern crate alloc;
 
 use alloc::vec::Vec;
 use core::fmt::{self, Debug};
 
 use ruthere_core::{PresenceSchema, PresenceUpdate, Timestamp};
-use ruthere_store::InMemoryStore;
-pub use ruthere_store::{
-    LabelVisibilityPolicy, PresenceEntryKey, PublishOutcome, RetainedChanges, RetainedGap,
-    RetainedResult, RetainedStatus, SchemaEntryKey, SchemaWatchScope, StoreChange, StoreChangeKind,
-    StoreExpired, StoreHidden, StoreRetracted, StoreStats, VisibilityContext, VisibilityPolicy,
-    WatchScope, WatcherCursor, by_visibility_label,
+
+use crate::store::{
+    InMemoryStore, PublishOutcome, RetainedChanges, RetainedStatus, SchemaEntryKey,
+    SchemaWatchScope, StoreStats, VisibilityPolicy, WatcherCursor,
 };
 mod traits;
 pub use traits::{PresenceIngress, PresenceWatch};
@@ -389,9 +383,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        PresenceEntryKey, PresenceIngress, PresenceServer, PresenceWatch, PublishOutcome,
-        RetainedStatus, StoreChangeKind, StoreRetracted,
+    use super::{PresenceIngress, PresenceServer, PresenceWatch};
+    use crate::store::{
+        PresenceEntryKey, PublishOutcome, RetainedStatus, StoreChangeKind, StoreRetracted,
+        WatchScope, by_visibility_label,
     };
     use ruthere_core::{
         Activity, Availability, Expiry, PresenceAddress, PresenceUpdate, Schema, Timestamp,
@@ -463,13 +458,13 @@ mod tests {
     #[test]
     fn server_polls_visible_changes_through_watchers() {
         let mut server = PresenceServer::<LabelSchema>::new();
-        let member_view = super::by_visibility_label(|visibility: &Visibility<&'static str>| {
+        let member_view = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(
                 visibility,
                 Visibility::Public | Visibility::Restricted("members")
             )
         });
-        let public_only = super::by_visibility_label(|visibility: &Visibility<&'static str>| {
+        let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(visibility, Visibility::Public)
         });
 
@@ -699,7 +694,7 @@ mod tests {
 
         assert_eq!(server.next_expiry(), Some(Timestamp::new(30)));
 
-        let scope = super::WatchScope::Context(10);
+        let scope = WatchScope::Context(10);
         let mut cursor = server.watcher_cursor();
         assert!(matches!(
             server.pending_status_scoped(cursor, &scope),

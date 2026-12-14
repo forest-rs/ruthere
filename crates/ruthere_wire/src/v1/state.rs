@@ -7,12 +7,12 @@ use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 
 use hashbrown::HashSet;
+use ruthere::SubjectPresenceSummary;
 use ruthere_core::{
     Activity, Availability, BuiltinFacet, Expiry, ExtensionFacet, FacetChange, PresenceAddress,
     PresenceFacet, PresenceFacetKind, PresenceSchema, PresenceSnapshot, PresenceUpdate, Timestamp,
     Visibility,
 };
-use ruthere_store::SubjectPresenceSummary;
 use serde::{Deserialize, Serialize};
 
 use crate::v1::core::tagged_optional_resource;
@@ -400,9 +400,9 @@ where
 }
 
 /// Portable wire representation of a server-projected
-/// [`ruthere_store::SubjectPresenceSummary`].
+/// [`ruthere::SubjectPresenceSummary`].
 ///
-/// Because [`ruthere_store::DefaultSubjectProjectionPolicy`] breaks ties using
+/// Because [`ruthere::DefaultSubjectProjectionPolicy`] breaks ties using
 /// private store-local recorded sequences that are absent from plain
 /// [`PresenceSnapshot`] values, servers can transmit authoritative projected
 /// summaries directly using `WireSubjectSummary` alongside (or instead of)

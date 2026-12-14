@@ -5,7 +5,8 @@ use alloc::collections::VecDeque;
 use core::fmt::{self, Debug};
 
 use ruthere_core::PresenceSchema;
-use ruthere_wire::v1::{ResyncReason, WatchPosition, WireWatchEvent};
+
+use crate::v1::{ResyncReason, WatchPosition, WireWatchEvent};
 
 /// Result of pushing one [`WireWatchEvent`] into a [`BoundedWatchQueue`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -66,8 +67,8 @@ enum QueueState {
 ///   [`WireWatchEvent::ResyncRequired`] carrying [`ResyncReason::SlowConsumer`]
 ///   at the latest observed `generation` and [`WatchPosition`], and suppresses
 ///   further deltas for that generation until a strictly newer subscription
-///   generation arrives (matching [`crate::RemoteReplica::invalidate`] and
-///   [`crate::RemoteReplica::begin_request`]).
+///   generation arrives (matching [`super::RemoteReplica::invalidate`] and
+///   [`super::RemoteReplica::begin_request`]).
 pub struct BoundedWatchQueue<Sc>
 where
     Sc: PresenceSchema,

@@ -27,9 +27,10 @@ mod policy;
 mod schema;
 mod views;
 
-use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
-use ruthere_core::{Activity, Availability, PresenceAddress, Timestamp, Visibility};
-use ruthere_server::{PresenceEntryKey, PresenceServer};
+use ruthere::{
+    Activity, Availability, ExpiryPolicy, PresenceAddress, PresenceBeacon, PresenceEntryKey,
+    PresenceServer, Timestamp, Visibility,
+};
 
 use policy::{FleetProjectionPolicy, FleetViewer};
 use schema::{
@@ -590,9 +591,10 @@ fn format_progress(progress: ProgressAssessment) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
-    use ruthere_core::{Activity, Availability, PresenceAddress, Timestamp, Visibility};
-    use ruthere_server::{PresenceEntryKey, PresenceServer, PublishOutcome};
+    use ruthere::{
+        Activity, Availability, ExpiryPolicy, PresenceAddress, PresenceBeacon, PresenceEntryKey,
+        PresenceServer, PublishOutcome, Timestamp, Visibility,
+    };
 
     use crate::policy::{FleetProjectionPolicy, FleetViewer};
     use crate::schema::{

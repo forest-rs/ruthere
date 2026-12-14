@@ -5,9 +5,9 @@
 
 use core::cmp::Ordering;
 
-use ruthere_core::{PresenceAddress, PresenceSnapshot, Visibility};
-use ruthere_store::{
-    DefaultSubjectProjectionPolicy, SubjectProjectionPolicy, VisibilityContext, VisibilityPolicy,
+use ruthere::{
+    DefaultSubjectProjectionPolicy, PresenceAddress, PresenceSnapshot, SubjectProjectionPolicy,
+    Visibility, VisibilityContext, VisibilityPolicy,
 };
 
 use crate::schema::{
@@ -95,7 +95,7 @@ impl VisibilityPolicy<FleetSchema> for FleetViewer {
 ///
 /// Because this comparator does not depend on liveness-only timestamps
 /// (`observed_at` or `last_seen`), projected headlines stay invariant across
-/// coalesced [`ruthere_store::PublishOutcome::Refreshed`] heartbeats.
+/// coalesced [`ruthere::PublishOutcome::Refreshed`] heartbeats.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FleetProjectionPolicy;
 

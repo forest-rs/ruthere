@@ -5,11 +5,11 @@
 
 use core::cmp::Ordering;
 
-use ruthere_core::{
-    Activity, Availability, ExtensionFacet, PresenceAddress, PresenceSchema, PresenceSnapshot,
-    PresenceUpdate, Timestamp, Visibility,
+use ruthere::{
+    Activity, Availability, Expiry, ExtensionFacet, InMemoryStore, PresenceAddress, PresenceSchema,
+    PresenceSnapshot, PresenceUpdate, SubjectPresenceSummary, Timestamp, Visibility,
+    by_visibility_label,
 };
-use ruthere_store::{InMemoryStore, SubjectPresenceSummary, by_visibility_label};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct SubjectId(&'static str);
@@ -117,7 +117,7 @@ fn main() {
                 desktop_client,
                 Visibility::Restricted("travel-party"),
                 Timestamp::new(100),
-                ruthere_core::Expiry::At(Timestamp::new(160)),
+                Expiry::At(Timestamp::new(160)),
             )
             .set_availability(Availability::Available)
             .set_activity(Activity::Editing)
@@ -136,7 +136,7 @@ fn main() {
                 tracker_bridge,
                 Visibility::Restricted("travel-party"),
                 Timestamp::new(97),
-                ruthere_core::Expiry::At(Timestamp::new(140)),
+                Expiry::At(Timestamp::new(140)),
             )
             .set_last_seen(Timestamp::new(97))
             .set_extension(ExampleFacet::Relationship(
@@ -155,7 +155,7 @@ fn main() {
                 courier_bridge,
                 Visibility::Public,
                 Timestamp::new(102),
-                ruthere_core::Expiry::At(Timestamp::new(220)),
+                Expiry::At(Timestamp::new(220)),
             )
             .set_extension(ExampleFacet::Relationship(
                 SubjectResourceRelationship::External,

@@ -13,6 +13,8 @@ env:
   # This should be limited to packages that are intended for publishing.
   RUST_MIN_VER_PKGS: >-
     -p ruthere_core
+    -p ruthere
+    -p ruthere_wire
   # List of packages that don't support `no_std`.
   RUST_STD_ONLY_PKGS: >-
     --exclude associated_resource_flow

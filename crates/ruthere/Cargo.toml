@@ -1,15 +1,16 @@
 [package]
-name = "ruthere_beacon"
+name = "ruthere"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Write-side publication helpers for ruthere presence facts"
+description = "Scoped, time-sensitive in-process presence store, projections, visibility filtering, and local server for Rust"
 keywords = ["presence", "realtime", "state"]
 categories = ["data-structures", "no-std"]
 
 [dependencies]
+hashbrown.workspace = true
 ruthere_core.workspace = true
 
 [lints]

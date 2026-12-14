@@ -3,13 +3,18 @@
 
 #![no_std]
 
-//! Portable, versioned wire representations and serialization for `ruthere`.
+//! Portable, versioned wire representations, serialization, and remote
+//! watch/resync replication for `ruthere`.
 //!
-//! `ruthere_wire` sits at the process boundary outside `ruthere_core`,
-//! `ruthere_store`, `ruthere_beacon`, and `ruthere_server`. It keeps the four
-//! foundational crates free of serialization and framing concerns while giving
-//! networked applications explicit, versioned, format-agnostic (`serde`) data
-//! transfer objects and validation rules for untrusted input.
+//! `ruthere_wire` sits at the process boundary outside `ruthere_core` and
+//! `ruthere`. It keeps the in-process presence crates free of serialization
+//! and protocol-compatibility concerns while giving networked applications:
+//!
+//! - [`v1`]: explicit, versioned, format-agnostic (`serde`) data transfer
+//!   objects and untrusted-input validation rules ([`WireLimits`]).
+//! - [`watch`]: runtime-agnostic server/client replication state machines
+//!   (`WatchHost`, `BoundedWatchQueue`, `RemoteReplica`, `WatchTransport`,
+//!   `AsyncWatcher`) using only `core::future::Future`.
 //!
 //! # Architectural Contracts
 //!
@@ -32,17 +37,17 @@
 //!   Serde or implement [`WireExtension`] manually for decoupled wire DTOs and
 //!   untrusted-payload validation.
 //! - **Bounded validation:** Converting untrusted wire structures into
-//!   canonical `ruthere_core` / `ruthere_store` values checks [`WireLimits`]
+//!   canonical `ruthere_core` / `ruthere` values checks [`WireLimits`]
 //!   and structural invariants (such as unique facet kinds per snapshot, unique
 //!   entries per baseline, and strictly increasing delta sequences). Callers
 //!   should still enforce byte-size frame limits at the transport layer before
 //!   deserialization.
 //! - **Server-authoritative expiry:** [`v1::WireBaseline`] and
 //!   [`v1::WireSnapshot`] carry `expiry` as informational server-clock metadata
-//!   only. Because `ruthere_store` coalesces liveness-only heartbeats without
-//!   advancing the retained sequence, remote consumers must rely on server
-//!   [`v1::WireChangeKind::Expired`] events or baseline replacement rather than
-//!   running local TTL eviction timers.
+//!   only. Because `ruthere::InMemoryStore` coalesces liveness-only heartbeats
+//!   without advancing the retained sequence, remote consumers must rely on
+//!   server [`v1::WireChangeKind::Expired`] events or baseline replacement
+//!   rather than running local TTL eviction timers.
 
 extern crate alloc;
 
@@ -53,6 +58,7 @@ use ruthere_core::{ExtensionFacet, Never};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub mod v1;
+pub mod watch;
 
 #[cfg(test)]
 mod tests;
@@ -393,22 +399,26 @@ macro_rules! impl_wire_extension {
     ($facet:ty) => {
         impl $crate::WireExtension for $facet {
             type WireValue = Self;
-            type WireKind = <Self as ::ruthere_core::ExtensionFacet>::Kind;
+            type WireKind = Self::Kind;
 
             fn to_wire_value(&self) -> Self::WireValue {
-                self.clone()
+                ::core::clone::Clone::clone(self)
             }
 
-            fn from_wire_value(wire: Self::WireValue) -> Result<Self, $crate::WireError> {
-                Ok(wire)
+            fn from_wire_value(
+                wire: Self::WireValue,
+            ) -> ::core::result::Result<Self, $crate::WireError> {
+                ::core::result::Result::Ok(wire)
             }
 
             fn to_wire_kind(kind: &Self::Kind) -> Self::WireKind {
-                kind.clone()
+                ::core::clone::Clone::clone(kind)
             }
 
-            fn from_wire_kind(wire: Self::WireKind) -> Result<Self::Kind, $crate::WireError> {
-                Ok(wire)
+            fn from_wire_kind(
+                wire: Self::WireKind,
+            ) -> ::core::result::Result<Self::Kind, $crate::WireError> {
+                ::core::result::Result::Ok(wire)
             }
         }
     };

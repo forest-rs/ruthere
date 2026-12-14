@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use ruthere_core::{ExtensionFacet, PresenceSchema, PresenceSnapshot, Timestamp};
+use ruthere::{ExtensionFacet, PresenceSchema, PresenceSnapshot, Timestamp};
 
 /// A participant in the workspace: either a human teammate or an AI agent.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -143,7 +143,7 @@ impl fmt::Display for AttentionState {
     }
 }
 
-/// Extension facets layered on top of `ruthere_core`'s built-in facets.
+/// Extension facets layered on top of `ruthere`'s built-in facets.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum WorkspaceFacet {
     /// Current operational attention state.

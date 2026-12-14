@@ -16,6 +16,10 @@
 
 extern crate alloc;
 
+pub mod beacon;
+
+pub use beacon::{ExpiryPolicy, PresenceBeacon};
+
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt::{self, Debug};

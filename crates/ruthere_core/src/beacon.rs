@@ -1,18 +1,16 @@
 // Copyright 2026 the ruthere Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-#![no_std]
-
 //! Write-side publication helpers for `ruthere`.
 //!
-//! `ruthere_beacon` owns publication ergonomics for one addressed presence
-//! source. It intentionally does not own storage, transport, background
-//! scheduling, or wall-clock access.
+//! `beacon` owns publication ergonomics for one addressed presence source. It
+//! intentionally does not own storage, transport, background scheduling, or
+//! wall-clock access.
 
 use core::fmt::{self, Debug};
 use core::marker::PhantomData;
 
-use ruthere_core::{PresenceSchema, PresenceUpdate, SchemaAddress, Timestamp, Visibility};
+use crate::{Expiry, PresenceSchema, PresenceUpdate, SchemaAddress, Timestamp, Visibility};
 
 /// Expiry policy resolved against each observation timestamp.
 ///
@@ -29,11 +27,11 @@ pub enum ExpiryPolicy {
 impl ExpiryPolicy {
     /// Resolves the concrete expiry attached to an observation at `observed_at`.
     #[must_use]
-    pub const fn resolve(self, observed_at: Timestamp) -> ruthere_core::Expiry {
+    pub const fn resolve(self, observed_at: Timestamp) -> Expiry {
         match self {
-            Self::Never => ruthere_core::Expiry::Never,
+            Self::Never => Expiry::Never,
             Self::After(delta) => {
-                ruthere_core::Expiry::At(Timestamp::new(observed_at.get().saturating_add(delta)))
+                Expiry::At(Timestamp::new(observed_at.get().saturating_add(delta)))
             }
         }
     }
@@ -48,9 +46,9 @@ impl ExpiryPolicy {
 /// # Example
 ///
 /// ```
-/// use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
 /// use ruthere_core::{
-///     Activity, Availability, PresenceAddress, Schema, Timestamp, Visibility,
+///     Activity, Availability, ExpiryPolicy, PresenceAddress, PresenceBeacon, Schema, Timestamp,
+///     Visibility,
 /// };
 ///
 /// type DocSchema = Schema<&'static str, &'static str, &'static str, &'static str, &'static str>;
@@ -208,7 +206,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{ExpiryPolicy, PresenceBeacon};
-    use ruthere_core::{
+    use crate::{
         Activity, Availability, BuiltinFacet, Expiry, ExtensionFacet, FacetChange, PresenceAddress,
         PresenceFacet, PresenceFacetKind, Schema, Timestamp, Visibility,
     };
