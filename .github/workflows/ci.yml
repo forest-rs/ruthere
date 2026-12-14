@@ -17,6 +17,7 @@ env:
   RUST_STD_ONLY_PKGS: >-
     --exclude associated_resource_flow
     --exclude basic_presence_flow
+    --exclude human_agent_workspace
     --exclude watcher_presence_flow
   # List of packages that don't support wasip1
   RUST_NO_WASIP1_PKGS:

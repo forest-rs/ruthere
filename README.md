@@ -83,6 +83,7 @@ Run the examples to see the intended call sites:
 cargo run -p basic_presence_flow
 cargo run -p watcher_presence_flow
 cargo run -p associated_resource_flow
+cargo run -p human_agent_workspace
 ```
 
 ## Extension Points

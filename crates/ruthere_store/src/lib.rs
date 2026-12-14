@@ -4209,4 +4209,44 @@ mod tests {
         assert_value_traits::<SubjectPresenceSummary<BareSchema>>();
         assert_value_traits::<VisibilityContext<'_, BareSchema>>();
     }
+
+    #[test]
+    fn subject_summary_dominant_snapshot_matches_both_origin_and_resource() {
+        let mut store = InMemoryStore::<UnitSchema>::new();
+
+        // Same origin (100) asserts two resources for the same subject/context:
+        // resource 1 (inserted first) is passive Observing; resource 2 is Editing.
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new(1_u64, 9_u64, Some(1_u64)),
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Observing),
+        );
+        store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new(1_u64, 9_u64, Some(2_u64)),
+                100_u64,
+                Visibility::Public,
+                Timestamp::new(11),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Editing),
+        );
+
+        let summary = store
+            .subject_summary_in_context(&1_u64, &9_u64)
+            .expect("summary should exist");
+        let dominant = summary
+            .dominant_snapshot()
+            .expect("dominant snapshot should be present in summary resources");
+
+        assert_eq!(summary.dominant_origin, 100_u64);
+        assert_eq!(summary.dominant_resource, Some(2_u64));
+        assert_eq!(dominant.address.resource, Some(2_u64));
+        assert_eq!(dominant.activity(), Some(Activity::Editing));
+    }
 }

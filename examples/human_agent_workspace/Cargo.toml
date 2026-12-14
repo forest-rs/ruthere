@@ -1,0 +1,20 @@
+[package]
+name = "human_agent_workspace"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Executable example demonstrating mixed human and agent situational awareness in ruthere"
+keywords = ["presence", "example", "agents"]
+categories = ["command-line-utilities"]
+publish = false
+
+[dependencies]
+ruthere_beacon.workspace = true
+ruthere_core.workspace = true
+ruthere_server.workspace = true
+ruthere_store.workspace = true
+
+[lints]
+workspace = true
