@@ -1,0 +1,19 @@
+[package]
+name = "ruthere_wire"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Portable, versioned wire representations and serialization for ruthere"
+keywords = ["presence", "realtime", "serialization", "wire"]
+categories = ["data-structures", "encoding", "no-std"]
+
+[dependencies]
+hashbrown.workspace = true
+ruthere_core.workspace = true
+ruthere_store.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true
