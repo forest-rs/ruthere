@@ -84,6 +84,7 @@ cargo run -p basic_presence_flow
 cargo run -p watcher_presence_flow
 cargo run -p associated_resource_flow
 cargo run -p human_agent_workspace
+cargo run -p supervised_worker_fleet
 ```
 
 ## Extension Points
