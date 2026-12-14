@@ -20,12 +20,15 @@ env:
     --exclude associated_resource_flow
     --exclude basic_presence_flow
     --exclude human_agent_workspace
+    --exclude networked_presence
     --exclude supervised_worker_fleet
     --exclude watcher_presence_flow
   # List of packages that don't support wasip1
-  RUST_NO_WASIP1_PKGS:
+  RUST_NO_WASIP1_PKGS: >-
+    --exclude networked_presence
   # List of packages that don't support wasm32
-  RUST_NO_WASM_PKGS:
+  RUST_NO_WASM_PKGS: >-
+    --exclude networked_presence
   # List of features that depend on the standard library and will be excluded from no_std checks.
   FEATURES_DEPENDING_ON_STD: "std"
 
