@@ -25,11 +25,12 @@
 
 mod policy;
 mod schema;
+mod ui;
 mod views;
 
 use ruthere::{
     Activity, Availability, ExpiryPolicy, PresenceAddress, PresenceBeacon, PresenceEntryKey,
-    PresenceServer, Timestamp, Visibility,
+    PresenceServer, PublishOutcome, Timestamp, Visibility,
 };
 
 use policy::{FleetProjectionPolicy, FleetViewer};
@@ -38,12 +39,16 @@ use schema::{
     FleetSubject, GateState, Handoff, HumanId, Participant, ProgressState, QueueId,
     SupervisorVerdict, TaskId, TaskLifecycle, TaskVerdict, WorkerId, supervisor_verdict,
 };
+use ui::{
+    COLOR_BLUE, COLOR_CYAN, COLOR_GREEN, COLOR_MAGENTA, COLOR_RED, COLOR_YELLOW, StyleFlags, Ui,
+};
 use views::{
-    CorroborationStatus, ProgressAssessment, approval_queue, orphan_and_handoff_report,
-    task_health_report,
+    AssigneeStatus, CorroborationStatus, PendingGate, ProgressAssessment, approval_queue,
+    orphan_and_handoff_report, task_health_report,
 };
 
 fn main() {
+    let ui = Ui::detect();
     let mut server = PresenceServer::<FleetSchema>::new();
 
     let billing = QueueId("queue:billing");
@@ -365,43 +370,67 @@ fn main() {
     );
     let beta_hb_2 = server.receive(beta_task_201.heartbeat_at(Timestamp::new(175)));
 
-    println!("=== Supervised Worker Fleet Awareness (t=180) ===");
-    println!("beta liveness heartbeats: {beta_hb_1:?}, {beta_hb_2:?}");
+    ui.banner("🏭", "Supervised Worker Fleet Awareness (t=180)");
+    ui.kv("queue", &billing.to_string());
+    let coalesced = [beta_hb_1, beta_hb_2]
+        .iter()
+        .filter(|outcome| matches!(outcome, PublishOutcome::Refreshed))
+        .count();
+    ui.kv(
+        "beta liveness heartbeats",
+        &format!(
+            "{}  {coalesced}/2 coalesced without advancing progress",
+            ui.badge("REFRESHED", COLOR_GREEN)
+        ),
+    );
 
     // -------------------------------------------------------------------------
     // 2. Observer-relative corroboration & progress-vs-liveness at t=180
     // -------------------------------------------------------------------------
     let now = Timestamp::new(180);
     let ops_health = task_health_report(server.store(), &queues, &ops_viewer, now, 50);
-    println!("\n--- Task Health (TeamOperator for {billing}) ---");
+    ui.section("🩺", &format!("Task Health — TeamOperator ({billing})"));
     for entry in &ops_health {
-        let corr = format_corroboration(entry.corroboration);
-        let prog = format_progress(entry.progress);
+        let corr = format_corroboration(&ui, entry.corroboration);
+        let prog = format_progress(&ui, entry.progress);
         let epoch = entry
             .assignment
             .map_or_else(|| "none".to_owned(), |id| id.to_string());
-        println!(
-            "  worker:{} task:{} ({epoch}) — {corr} | {prog} (process_corroborated={})",
-            entry.worker, entry.task, entry.worker_process_corroborated
-        );
+        let proc_tag = if entry.worker_process_corroborated {
+            ui.paint("process corroborated", COLOR_GREEN, StyleFlags::DIM)
+        } else {
+            ui.paint("process uncorroborated", COLOR_YELLOW, StyleFlags::DIM)
+        };
+        ui.item(&format!(
+            "worker:{}  task:{}  {}",
+            entry.worker,
+            entry.task,
+            ui.dim(&format!("({epoch})"))
+        ));
+        ui.detail("corroboration", &format!("{corr}  ({proc_tag})"));
+        ui.detail("progress", &prog);
     }
 
     let partner_health = task_health_report(server.store(), &queues, &partner_viewer, now, 50);
-    println!("\n--- Task Health (PartnerObserver — no TeamOps telemetry visibility) ---");
+    ui.section(
+        "🔭",
+        "Task Health — PartnerObserver (No TeamOps Telemetry Visibility)",
+    );
     for entry in &partner_health {
-        println!(
-            "  worker:{} task:{} — {}",
-            entry.worker,
-            entry.task,
-            format_corroboration(entry.corroboration)
+        ui.kv(
+            &format!("{} / {}", entry.worker, entry.task),
+            &format_corroboration(&ui, entry.corroboration),
         );
     }
 
     let worker_self_health = task_health_report(server.store(), &queues, &worker_viewer, now, 50);
-    println!(
-        "  (worker:{alpha} observer sees {} live task entries, all with {})",
-        worker_self_health.len(),
-        format_corroboration(worker_self_health[0].corroboration)
+    ui.kv(
+        &format!("worker:{alpha} self view"),
+        &format!(
+            "{} live task entries  ({})",
+            worker_self_health.len(),
+            format_corroboration(&ui, worker_self_health[0].corroboration)
+        ),
     );
 
     // -------------------------------------------------------------------------
@@ -431,13 +460,28 @@ fn main() {
     let dominant = alpha_summary
         .dominant_snapshot()
         .expect("dominant snapshot should exist");
-    println!("\n--- Multi-Supervisor Projection for worker:{alpha} ---");
-    println!(
-        "  dominant_origin={}, dominant_resource={:?}, verdict={:?}",
-        alpha_summary.dominant_origin,
-        alpha_summary.dominant_resource,
-        supervisor_verdict(dominant)
+    ui.section(
+        "⚖️",
+        &format!("Multi-Supervisor Projection for worker:{alpha}"),
     );
+    ui.kv(
+        "dominant origin",
+        &alpha_summary.dominant_origin.to_string(),
+    );
+    let dom_res = alpha_summary
+        .dominant_resource
+        .map_or_else(|| "none".to_owned(), |res| res.to_string());
+    ui.kv("dominant resource", &dom_res);
+    let verdict_label = match supervisor_verdict(dominant) {
+        Some(SupervisorVerdict::Healthy) => ui.badge("HEALTHY", COLOR_GREEN),
+        Some(SupervisorVerdict::Failed { reason, since }) => format!(
+            "{}  {reason} {}",
+            ui.badge("FAILED", COLOR_RED),
+            ui.dim(&format!("(since t={})", since.get()))
+        ),
+        None => ui.dim("none"),
+    };
+    ui.kv("verdict", &verdict_label);
 
     // -------------------------------------------------------------------------
     // 4. Handoff (alpha -> delta) & Orphaned Work (gamma lease expired at t=140)
@@ -486,36 +530,64 @@ fn main() {
 
     let at_190 = Timestamp::new(190);
     let orphan_report = orphan_and_handoff_report(server.store(), &queues, &ops_viewer, at_190);
-    println!("\n--- Orphaned Work & Handoffs (t=190, before expire() even runs) ---");
+    ui.section(
+        "🔄",
+        "Orphaned Work & Handoffs (t=190, Before expire() Runs)",
+    );
     for orphan in &orphan_report.orphaned {
-        println!(
-            "  ORPHANED task:{} {} (last_assignee=worker:{}, pending_gates={:?})",
-            orphan.task, orphan.assignment, orphan.last_assignee, orphan.pending_gates
-        );
+        ui.item(&format!(
+            "{}  task:{} {}",
+            ui.badge("ORPHANED", COLOR_RED),
+            orphan.task,
+            ui.dim(&format!("({})", orphan.assignment))
+        ));
+        ui.detail("last assignee", &format!("worker:{}", orphan.last_assignee));
+        let gates = format_gates(&ui, &orphan.pending_gates);
+        ui.detail("pending gates", &gates);
     }
     for handoff in &orphan_report.handoffs {
-        println!(
-            "  HANDOFF task:{} {}: worker:{} -> worker:{} (receiver_status={:?}, pending_gates={:?})",
+        let status_badge = match handoff.receiver_status {
+            AssigneeStatus::Active => ui.badge("RECEIVER ACTIVE", COLOR_GREEN),
+            AssigneeStatus::Orphaned => ui.badge("RECEIVER ORPHANED", COLOR_RED),
+            AssigneeStatus::InsufficientVisibility => {
+                ui.badge("INSUFFICIENT VISIBILITY", COLOR_BLUE)
+            }
+        };
+        ui.item(&format!(
+            "{}  task:{} {}  worker:{} -> worker:{}",
+            ui.badge("HANDOFF", COLOR_MAGENTA),
             handoff.task,
-            handoff.handoff.assignment,
+            ui.dim(&format!("({})", handoff.handoff.assignment)),
             handoff.handoff.from,
             handoff.handoff.to,
-            handoff.receiver_status,
-            handoff.pending_gates
-        );
+        ));
+        ui.detail("receiver status", &status_badge);
+        ui.detail("reason", handoff.handoff.reason);
+        ui.detail("pending gates", &format_gates(&ui, &handoff.pending_gates));
     }
 
     let approvals = approval_queue(server.store(), &queues, &ops_viewer, alice, at_190);
-    println!(
-        "\n--- Approval Queue at t=190 (semantic `since` order, strict per-task delegation) ---"
+    ui.section(
+        "📥",
+        "Approval Queue (t=190, Semantic `since` Order, Per-Task Delegation)",
     );
     for item in &approvals {
-        println!(
-            "  [since={}] task:{} — {} (delegated_by={:?})",
-            item.since.get(),
-            item.task,
-            item.gate,
-            item.delegation.map(|d| d.by)
+        let delegator = item
+            .delegation
+            .map_or_else(|| "none".to_owned(), |d| d.by.to_string());
+        let badge = match item.gate {
+            GateState::NeedsApproval { .. } => ui.badge("NEEDS APPROVAL", COLOR_YELLOW),
+            GateState::BlockedOn { .. } => ui.badge("BLOCKED", COLOR_RED),
+        };
+        ui.item(&format!("{badge}  task:{}", item.task));
+        ui.detail("gate", &item.gate.to_string());
+        ui.detail(
+            "metadata",
+            &format!(
+                "since=t={}, delegated_by={}",
+                item.since.get(),
+                ui.paint(&delegator, COLOR_BLUE, StyleFlags::BOLD)
+            ),
         );
     }
 
@@ -529,52 +601,81 @@ fn main() {
     ));
     let approvals_after_completion =
         approval_queue(server.store(), &queues, &ops_viewer, alice, at_195);
-    println!(
-        "  after task:inv-101 completes at t=195, remaining approval gates: {}",
-        approvals_after_completion.len()
+    ui.kv(
+        "after inv-101 completes",
+        &format!(
+            "{}  {} pending approval gate(s) remaining at t=195",
+            ui.badge("SUPPRESSED", COLOR_GREEN),
+            approvals_after_completion.len()
+        ),
     );
 
     let expired = server.expire(at_195);
     let stats = server.stats();
-    println!("\n--- Lifecycle & StoreStats (expired={expired}) ---");
-    println!(
-        "  active_entries={}, recorded={}, refreshed={}, retracted={}, expired={}",
-        stats.active_entries,
-        stats.recorded_publishes,
-        stats.refreshed_publishes,
-        stats.retracted_entries,
-        stats.expired_entries
+    ui.section("📊", &format!("Lifecycle & StoreStats (expired={expired})"));
+    ui.kv("active entries", &stats.active_entries.to_string());
+    ui.kv(
+        "lifecycle counters",
+        &format!(
+            "recorded={}, refreshed={}, retracted={}, expired={}",
+            stats.recorded_publishes,
+            stats.refreshed_publishes,
+            stats.retracted_entries,
+            stats.expired_entries
+        ),
     );
 }
 
-fn format_corroboration(status: CorroborationStatus) -> String {
+fn format_gates(ui: &Ui, gates: &[PendingGate]) -> String {
+    if gates.is_empty() {
+        return ui.dim("none");
+    }
+    gates
+        .iter()
+        .map(|pending| {
+            format!(
+                "{} {}",
+                pending.gate,
+                ui.dim(&format!("({})", pending.origin))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn format_corroboration(ui: &Ui, status: CorroborationStatus) -> String {
     match status {
-        CorroborationStatus::Corroborated { supervisor_count } => {
-            format!("corroborated ({supervisor_count} supervisor(s))")
-        }
+        CorroborationStatus::Corroborated { supervisor_count } => format!(
+            "{}  {supervisor_count} supervisor(s)",
+            ui.badge("CORROBORATED", COLOR_GREEN)
+        ),
         CorroborationStatus::ObservedFailure {
             supervisor,
             reason,
             since,
         } => format!(
-            "observed failure by {supervisor} since t={}: {reason}",
+            "{}  by {supervisor} since t={}: {reason}",
+            ui.badge("OBSERVED FAILURE", COLOR_RED),
             since.get()
         ),
-        CorroborationStatus::MissingEvidence => "missing supervisor evidence".to_owned(),
-        CorroborationStatus::InsufficientVisibility => {
-            "insufficient visibility (supervisor telemetry hidden)".to_owned()
-        }
+        CorroborationStatus::MissingEvidence => ui.badge("MISSING EVIDENCE", COLOR_YELLOW),
+        CorroborationStatus::InsufficientVisibility => format!(
+            "{}  {}",
+            ui.badge("INSUFFICIENT VISIBILITY", COLOR_BLUE),
+            ui.dim("(supervisor telemetry hidden)")
+        ),
     }
 }
 
-fn format_progress(progress: ProgressAssessment) -> String {
+fn format_progress(ui: &Ui, progress: ProgressAssessment) -> String {
     match progress {
         ProgressAssessment::Advancing {
             milestone,
             completed_units,
             advanced_at,
         } => format!(
-            "advancing ({milestone}, {completed_units} units, last_advance=t={})",
+            "{}  {milestone} ({completed_units} units, last_advance=t={})",
+            ui.badge("ADVANCING", COLOR_CYAN),
             advanced_at.get()
         ),
         ProgressAssessment::AliveWithoutProgress {
@@ -583,9 +684,10 @@ fn format_progress(progress: ProgressAssessment) -> String {
             stalled_for,
             ..
         } => format!(
-            "ALIVE WITHOUT PROGRESS ({milestone}, stuck at {completed_units} units for {stalled_for})"
+            "{}  {milestone} (stuck at {completed_units} units for {stalled_for})",
+            ui.badge("ALIVE WITHOUT PROGRESS", COLOR_RED)
         ),
-        ProgressAssessment::Unreported => "progress unreported".to_owned(),
+        ProgressAssessment::Unreported => ui.dim("progress unreported"),
     }
 }
 

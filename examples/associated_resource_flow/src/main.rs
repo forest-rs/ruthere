@@ -4,6 +4,10 @@
 //! Runnable example for direct and associated resources in `ruthere`.
 
 use core::cmp::Ordering;
+use std::env;
+use std::fmt::Write as _;
+use std::io::{self, IsTerminal};
+use std::ops::BitOr;
 
 use ruthere::{
     Activity, Availability, Expiry, ExtensionFacet, InMemoryStore, PresenceAddress, PresenceSchema,
@@ -87,6 +91,7 @@ type Snapshot = PresenceSnapshot<TravelSchema>;
 type Summary = SubjectPresenceSummary<TravelSchema>;
 
 fn main() {
+    let ui = Ui::detect();
     let mut store = Store::new();
     let travel = ContextId("travel");
 
@@ -176,29 +181,31 @@ fn main() {
         matches!(visibility, Visibility::Public)
     });
 
-    println!("associated_resource_flow");
-    println!("published sequences: {laptop_sequence}, {keys_sequence}, {package_sequence}");
-    println!();
+    ui.banner("🧳", "Associated Resource Presence Flow");
+    ui.kv("subject", "bruce");
+    ui.kv("context", travel.0);
+    ui.kv(
+        "published sequences",
+        &format!("#{laptop_sequence}, #{keys_sequence}, #{package_sequence}"),
+    );
 
     let travel_party_summary = store
         .subject_summary_in_context_visible(&SubjectId("bruce"), &travel, &travel_party_view)
         .expect("travel-party summary should exist");
-    println!("travel-party summary");
-    print_summary(&travel_party_summary);
-    println!();
+    ui.section("👥", "Travel-Party Summary");
+    print_summary(&ui, &travel_party_summary);
 
     let public_summary = store
         .subject_summary_in_context_visible(&SubjectId("bruce"), &travel, &public_only)
         .expect("public summary should exist");
-    println!("public summary");
-    print_summary(&public_summary);
-    println!();
+    ui.section("🌍", "Public Summary");
+    print_summary(&ui, &public_summary);
 
     let mut visible_resources = store.snapshots_in_context_visible(&travel, &travel_party_view);
     visible_resources.sort_by(compare_snapshots);
-    println!("travel-party resource drill-down");
+    ui.section("🔎", "Travel-Party Resource Drill-Down");
     for snapshot in &visible_resources {
-        print_snapshot(snapshot);
+        print_snapshot(&ui, snapshot);
     }
 }
 
@@ -209,52 +216,231 @@ fn compare_snapshots(left: &Snapshot, right: &Snapshot) -> Ordering {
         .then_with(|| left.origin.cmp(&right.origin))
 }
 
-fn print_summary(summary: &Summary) {
+fn print_summary(ui: &Ui, summary: &Summary) {
     let dominant = summary
         .dominant_resource
         .as_ref()
         .map_or("none", |resource| resource.0);
 
-    println!("  subject: {}", summary.subject.0);
-    println!("  context: {}", summary.context.0);
-    println!(
-        "  headline: availability={:?}, activity={:?}",
-        summary.availability, summary.activity
+    ui.kv("subject", summary.subject.0);
+    ui.kv("context", summary.context.0);
+    ui.kv(
+        "headline",
+        &ui.headline(summary.availability, summary.activity),
     );
-    println!("  dominant resource: {dominant}");
-    println!("  dominant origin: {}", summary.dominant_origin.0);
-    println!("  raw resources: {}", summary.resources.len());
+    ui.kv("dominant resource", dominant);
+    ui.kv("dominant origin", summary.dominant_origin.0);
+    ui.kv("raw resources", &summary.resources.len().to_string());
 }
 
-fn print_snapshot(snapshot: &Snapshot) {
+fn print_snapshot(ui: &Ui, snapshot: &Snapshot) {
     let resource = snapshot
         .address
         .resource
         .as_ref()
         .map_or("none", |resource| resource.0);
 
-    println!("  resource: {resource}");
-    println!("    origin: {}", snapshot.origin.0);
-    println!("    visibility: {}", visibility_label(&snapshot.visibility));
-    println!(
-        "    builtins: availability={:?}, activity={:?}, last_seen={:?}",
-        snapshot.availability(),
-        snapshot.activity(),
-        snapshot.last_seen()
+    ui.item(resource);
+    ui.detail("origin", snapshot.origin.0);
+    ui.detail(
+        "visibility",
+        &ui.visibility(visibility_label(&snapshot.visibility)),
     );
-    println!(
-        "    relationship: {}",
-        relationship(snapshot).map_or("none", relationship_label)
+    let last_seen = snapshot
+        .last_seen()
+        .map_or_else(|| ui.dim("none"), |ts| format!("t={}", ts.get()));
+    ui.detail(
+        "headline",
+        &format!(
+            "{}  {}",
+            ui.headline(snapshot.availability(), snapshot.activity()),
+            ui.dim(&format!("last_seen={last_seen}"))
+        ),
     );
-    println!(
-        "    class: {}",
-        resource_class(snapshot).map_or("none", resource_class_label)
+    if let Some(rel) = relationship(snapshot) {
+        let color = match rel {
+            SubjectResourceRelationship::Owned => COLOR_GREEN,
+            SubjectResourceRelationship::Associated => COLOR_CYAN,
+            SubjectResourceRelationship::External => COLOR_YELLOW,
+        };
+        ui.detail(
+            "relationship",
+            &ui.badge(&relationship_label(rel).to_uppercase(), color),
+        );
+    }
+    ui.detail(
+        "class",
+        resource_class(snapshot).map_or("none", resource_class_label),
     );
     if let Some(status) = delivery_status(snapshot) {
-        println!("    delivery status: {}", delivery_status_label(status));
+        ui.detail(
+            "delivery status",
+            &ui.badge(&delivery_status_label(status).to_uppercase(), COLOR_MAGENTA),
+        );
     }
     if let Some(location) = tracker_location(snapshot) {
-        println!("    tracker location: {location}");
+        ui.detail(
+            "tracker location",
+            &ui.paint(location, COLOR_CYAN, StyleFlags::BOLD),
+        );
+    }
+}
+
+const COLOR_RED: u8 = 31;
+const COLOR_GREEN: u8 = 32;
+const COLOR_YELLOW: u8 = 33;
+const COLOR_BLUE: u8 = 34;
+const COLOR_MAGENTA: u8 = 35;
+const COLOR_CYAN: u8 = 36;
+const COLOR_WHITE: u8 = 37;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StyleFlags(u8);
+
+impl StyleFlags {
+    const NONE: Self = Self(0);
+    const BOLD: Self = Self(1 << 0);
+    const DIM: Self = Self(1 << 1);
+
+    const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+impl BitOr for StyleFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Ui {
+    color: bool,
+}
+
+impl Ui {
+    fn detect() -> Self {
+        let forced = env::var_os("CLICOLOR_FORCE").is_some_and(|val| val != "0");
+        let disabled = env::var_os("NO_COLOR").is_some();
+        Self {
+            color: !disabled && (forced || io::stdout().is_terminal()),
+        }
+    }
+
+    fn banner(&self, icon: &str, title: &str) {
+        println!(
+            "{}",
+            self.paint(&format!("{icon} {title}"), COLOR_CYAN, StyleFlags::BOLD)
+        );
+        println!(
+            "{}",
+            self.paint(
+                "────────────────────────────────────────────────────────────",
+                COLOR_CYAN,
+                StyleFlags::DIM,
+            )
+        );
+    }
+
+    fn section(&self, icon: &str, title: &str) {
+        println!();
+        println!(
+            "{}",
+            self.paint(&format!("{icon} {title}"), COLOR_CYAN, StyleFlags::BOLD)
+        );
+    }
+
+    fn item(&self, title: &str) {
+        println!(
+            "  {}",
+            self.paint(&format!("• {title}"), COLOR_WHITE, StyleFlags::BOLD)
+        );
+    }
+
+    fn kv(&self, label: &str, value: &str) {
+        println!(
+            "  {} {}",
+            self.paint(&format!("{label:>24}:"), COLOR_WHITE, StyleFlags::DIM),
+            value
+        );
+    }
+
+    fn detail(&self, label: &str, value: &str) {
+        println!(
+            "    {} {}",
+            self.paint(&format!("{label:>20}:"), COLOR_WHITE, StyleFlags::DIM),
+            value
+        );
+    }
+
+    fn badge(&self, label: &str, color: u8) -> String {
+        self.paint(&format!("[{label}]"), color, StyleFlags::BOLD)
+    }
+
+    fn dim(&self, value: &str) -> String {
+        self.paint(value, COLOR_WHITE, StyleFlags::DIM)
+    }
+
+    fn visibility(&self, value: &str) -> String {
+        self.paint(value, COLOR_BLUE, StyleFlags::BOLD)
+    }
+
+    fn availability(&self, value: Option<Availability>) -> String {
+        match value {
+            Some(Availability::Available) => self.paint("available", COLOR_GREEN, StyleFlags::BOLD),
+            Some(Availability::Busy) => self.paint("busy", COLOR_RED, StyleFlags::BOLD),
+            Some(Availability::Away) => self.paint("away", COLOR_YELLOW, StyleFlags::BOLD),
+            Some(Availability::Offline) => self.paint("offline", COLOR_WHITE, StyleFlags::DIM),
+            Some(Availability::Unknown) => String::from("unknown"),
+            None => self.dim("none"),
+        }
+    }
+
+    fn activity(&self, value: Option<Activity>) -> String {
+        match value {
+            Some(Activity::Editing) => self.paint("editing", COLOR_MAGENTA, StyleFlags::BOLD),
+            Some(Activity::Presenting) => self.paint("presenting", COLOR_BLUE, StyleFlags::BOLD),
+            Some(Activity::Acting) => self.paint("acting", COLOR_CYAN, StyleFlags::BOLD),
+            Some(Activity::Observing) => self.paint("observing", COLOR_GREEN, StyleFlags::NONE),
+            Some(Activity::Navigating) => String::from("navigating"),
+            Some(Activity::Idle) => self.dim("idle"),
+            Some(Activity::Custom(code)) => {
+                self.paint(&format!("custom({code})"), COLOR_YELLOW, StyleFlags::BOLD)
+            }
+            None => self.dim("none"),
+        }
+    }
+
+    fn headline(&self, availability: Option<Availability>, activity: Option<Activity>) -> String {
+        format!(
+            "{} {} {}",
+            self.availability(availability),
+            self.dim("•"),
+            self.activity(activity),
+        )
+    }
+
+    fn paint(&self, value: &str, color: u8, flags: StyleFlags) -> String {
+        if !self.color {
+            return value.to_owned();
+        }
+        let mut codes = String::new();
+        if flags.contains(StyleFlags::BOLD) {
+            codes.push('1');
+        }
+        if flags.contains(StyleFlags::DIM) {
+            if !codes.is_empty() {
+                codes.push(';');
+            }
+            codes.push('2');
+        }
+        if !codes.is_empty() {
+            codes.push(';');
+        }
+        let _ = write!(&mut codes, "{color}");
+        format!("\u{1b}[{codes}m{value}\u{1b}[0m")
     }
 }
 
