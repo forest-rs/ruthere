@@ -72,6 +72,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "supervised_worker_fleet"
+version = "0.1.0"
+dependencies = [
+ "ruthere_beacon",
+ "ruthere_core",
+ "ruthere_server",
+ "ruthere_store",
+]
+
+[[package]]
 name = "watcher_presence_flow"
 version = "0.1.0"
 dependencies = [

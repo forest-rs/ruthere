@@ -8,6 +8,7 @@ members = [
     "examples/associated_resource_flow",
     "examples/basic_presence_flow",
     "examples/human_agent_workspace",
+    "examples/supervised_worker_fleet",
     "examples/watcher_presence_flow",
 ]
 
