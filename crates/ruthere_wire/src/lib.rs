@@ -4,7 +4,7 @@
 #![no_std]
 
 //! Portable, versioned wire representations, serialization, and remote
-//! watch/resync replication for `ruthere`.
+//! watch/resync replication for `ruthere` (`#![no_std]` + `alloc`).
 //!
 //! `ruthere_wire` sits at the process boundary outside `ruthere_core` and
 //! `ruthere`. It keeps the in-process presence crates free of serialization
@@ -13,8 +13,34 @@
 //! - [`v1`]: explicit, versioned, format-agnostic (`serde`) data transfer
 //!   objects and untrusted-input validation rules ([`WireLimits`]).
 //! - [`watch`]: runtime-agnostic server/client replication state machines
-//!   (`WatchHost`, `BoundedWatchQueue`, `RemoteReplica`, `WatchTransport`,
-//!   `AsyncWatcher`) using only `core::future::Future`.
+//!   ([`watch::WatchHost`], [`watch::BoundedWatchQueue`],
+//!   [`watch::RemoteReplica`], [`watch::WatchTransport`],
+//!   [`watch::AsyncWatcher`]) using only `core::future::Future`.
+//!
+//! # Typical Server-to-Client Flow (Where Each Type Goes)
+//!
+//! 1. **Server side:** create a [`watch::WatchHost`] with a fresh restart
+//!    `epoch`, [`ClockDomain`], and [`WireLimits`]. Derive an opaque
+//!    `observer_view` (for example `(principal_id, policy_revision)`) and
+//!    `VisibilityPolicy` from each authenticated session.
+//!    - Pass incoming [`v1::WireWatchRequest`]s to
+//!      [`watch::WatchHost::handle_request`] to produce a [`v1::WireWatchEvent`].
+//!    - Fan out incremental changes via [`watch::WatchHost::poll`] and buffer
+//!      outbound events per subscriber in [`watch::BoundedWatchQueue`].
+//!    - Wrap serialized frames in [`WireEnvelope::v1`] (enforcing transport
+//!      byte-size frame limits before deserializing).
+//! 2. **Client side:** maintain a local mirror with [`watch::RemoteReplica`]
+//!    (`begin_request` -> send [`v1::WireWatchRequest`] -> receive
+//!    [`v1::WireWatchEvent`] -> `apply_event`), or automate the protocol
+//!    lifecycle (`Subscribe -> Baseline -> Delta -> Resume -> ResyncRequired ->
+//!    Baseline`) with [`watch::AsyncWatcher`] over any [`watch::WatchTransport`]
+//!    (when a stream disconnects, callers reconnect and supply the replacement
+//!    transport via [`watch::AsyncWatcher::replace_transport`], and the driver
+//!    handles `Resume` and resynchronization automatically).
+//! 3. **One-shot RPCs / rosters:** convert canonical values via
+//!    [`v1::WireUpdate::from_canonical`], [`v1::WireSnapshot::from_canonical`],
+//!    or [`v1::WireSubjectSummary::from_canonical`], and validate untrusted
+//!    wire payloads with `try_into_canonical(&limits)`.
 //!
 //! # Architectural Contracts
 //!
@@ -48,6 +74,68 @@
 //!   without advancing the retained sequence, remote consumers must rely on
 //!   server [`v1::WireChangeKind::Expired`] events or baseline replacement
 //!   rather than running local TTL eviction timers.
+//!
+//! # Example: `WatchHost` + `RemoteReplica` Round-Trip
+//!
+//! Use owned axis types (such as `String` or integer IDs) so [`WireEnvelope`]
+//! payloads implement `serde::de::DeserializeOwned` and can be serialized and
+//! deserialized across network buffers with any Serde codec (JSON, postcard,
+//! CBOR, etc.).
+//!
+//! ```
+//! use ruthere::{
+//!     Activity, Availability, Expiry, PresenceAddress, PresenceUpdate, Schema, Timestamp,
+//!     Visibility, WatchScope, by_visibility_label,
+//! };
+//! use ruthere_wire::watch::{ApplyOutcome, RemoteReplica, WatchHost};
+//! use ruthere_wire::{ClockDomain, WireEnvelope, WireLimits};
+//!
+//! type RoomSchema = Schema<String, String, String, String, ()>;
+//!
+//! // Server side: authoritative WatchHost with a fresh restart epoch.
+//! let limits = WireLimits::default();
+//! let mut host = WatchHost::<RoomSchema>::new(1, ClockDomain::MonotonicMillis).with_limits(limits);
+//! let scope = WatchScope::Context(String::from("room-1"));
+//! let observer_view = ("bob", 1_u64);
+//! let public_only = by_visibility_label(|vis: &Visibility<()>| matches!(vis, Visibility::Public));
+//!
+//! // Client side: RemoteReplica drives Subscribe -> Baseline -> Delta.
+//! let mut replica = RemoteReplica::<RoomSchema>::new();
+//! let req = WireEnvelope::v1(replica.begin_request(&scope));
+//! let baseline_event = host
+//!     .handle_request(&req.into_v1().unwrap(), &observer_view, &public_only)
+//!     .unwrap();
+//! assert!(matches!(
+//!     replica.apply_event(baseline_event, &limits).unwrap(),
+//!     ApplyOutcome::BaselineApplied { snapshot_count: 0, .. }
+//! ));
+//!
+//! // Server receives an update and polls an incremental delta for the watcher.
+//! host.receive(
+//!     PresenceUpdate::new(
+//!         PresenceAddress::new(
+//!             String::from("alice"),
+//!             String::from("room-1"),
+//!             Some(String::from("laptop")),
+//!         ),
+//!         String::from("session/alice"),
+//!         Visibility::Public,
+//!         Timestamp::new(100),
+//!         Expiry::At(Timestamp::new(60_100)),
+//!     )
+//!     .set_availability(Availability::Available)
+//!     .set_activity(Activity::Editing),
+//! );
+//! let pos = replica.position().unwrap();
+//! let delta = host
+//!     .poll(replica.generation(), &scope, &observer_view, &public_only, pos)
+//!     .unwrap();
+//! assert!(matches!(
+//!     replica.apply_event(delta, &limits).unwrap(),
+//!     ApplyOutcome::DeltaApplied { applied_changes: 1, .. }
+//! ));
+//! assert_eq!(replica.len(), 1);
+//! ```
 
 extern crate alloc;
 
@@ -392,8 +480,49 @@ impl WireExtension for Never {
 /// [`ruthere_core::ExtensionFacet`] whose value and [`ExtensionFacet::Kind`]
 /// both implement [`serde::Serialize`] and [`serde::de::DeserializeOwned`].
 ///
+/// No direct `ruthere_core` dependency is required when invoking this macro
+/// from a downstream crate. To derive `Serialize` and `Deserialize` as shown
+/// below, add Serde with its derive feature to your `Cargo.toml`:
+///
+/// ```toml
+/// serde = { version = "1", default-features = false, features = ["derive"] }
+/// ```
+///
 /// Use a manual [`WireExtension`] implementation instead when you want a
 /// separate versioned wire DTO or custom untrusted-input validation.
+///
+/// # Example
+///
+/// ```
+/// use ruthere::ExtensionFacet;
+/// use ruthere_wire::{WireExtension, impl_wire_extension};
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+/// enum StatusKind {
+///     Focus,
+/// }
+///
+/// #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// enum StatusFacet {
+///     Focus(u32),
+/// }
+///
+/// impl ExtensionFacet for StatusFacet {
+///     type Kind = StatusKind;
+///
+///     fn kind(&self) -> Self::Kind {
+///         match self {
+///             Self::Focus(_) => StatusKind::Focus,
+///         }
+///     }
+/// }
+///
+/// impl_wire_extension!(StatusFacet);
+///
+/// let facet = StatusFacet::Focus(7);
+/// assert_eq!(StatusFacet::from_wire_value(facet.to_wire_value()).unwrap(), facet);
+/// ```
 #[macro_export]
 macro_rules! impl_wire_extension {
     ($facet:ty) => {

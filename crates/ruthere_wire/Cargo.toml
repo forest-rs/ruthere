@@ -5,9 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 description = "Portable, versioned wire representations, serialization, and remote watch/resync replication for ruthere"
 keywords = ["presence", "realtime", "serialization", "wire"]
 categories = ["data-structures", "encoding", "no-std"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 hashbrown.workspace = true

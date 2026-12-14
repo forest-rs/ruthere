@@ -5,9 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 description = "Scoped, time-sensitive in-process presence store, projections, visibility filtering, and local server for Rust"
 keywords = ["presence", "realtime", "state"]
 categories = ["data-structures", "no-std"]
+exclude = ["docs/"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 hashbrown.workspace = true

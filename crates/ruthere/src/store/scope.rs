@@ -7,8 +7,14 @@ use ruthere_core::{PresenceAddress, PresenceSchema};
 pub type SchemaWatchScope<Sc> =
     WatchScope<<Sc as PresenceSchema>::Subject, <Sc as PresenceSchema>::Context>;
 
-/// Scope filter limiting retained-log polling to a subset of subjects or
-/// contexts.
+/// Scope filter limiting baseline reads and retained-log polling to a subset
+/// of subjects or contexts.
+///
+/// Pass a `WatchScope` (or [`SchemaWatchScope`]) to
+/// [`crate::InMemoryStore::snapshots_in_scope*`](crate::InMemoryStore::snapshots_in_scope),
+/// `changes_since_*_scoped*`, [`crate::WatcherCursor::poll*_scoped*`](crate::WatcherCursor::poll_scoped),
+/// [`crate::PresenceServer::poll*_scoped*`](crate::PresenceServer::poll_scoped),
+/// or `ruthere_wire::watch::AsyncWatcher::new`.
 ///
 /// `WatchScope` composes orthogonally with [`crate::VisibilityPolicy`]: a
 /// watcher receives only changes that satisfy both its scope and its

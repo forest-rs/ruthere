@@ -45,6 +45,85 @@
 //!   [`ruthere::DefaultSubjectProjectionPolicy`]'s private sequence tie-breaker
 //!   remain authoritative on the server (and can be sent via
 //!   [`crate::v1::WireSubjectSummary`] or application roster DTOs).
+//!
+//! # Example: Slow-Consumer Queue Recovery
+//!
+//! ```
+//! use ruthere::{
+//!     Activity, Expiry, PresenceAddress, PresenceUpdate, Schema, Timestamp, Visibility, WatchScope,
+//!     by_visibility_label,
+//! };
+//! use ruthere_wire::v1::{ResyncReason, WireWatchEvent};
+//! use ruthere_wire::watch::{
+//!     ApplyOutcome, BoundedWatchQueue, QueuePushOutcome, RemoteReplica, WatchHost,
+//! };
+//! use ruthere_wire::{ClockDomain, WireLimits};
+//!
+//! type S = Schema<String, String, String, String, ()>;
+//!
+//! let limits = WireLimits {
+//!     max_changes_per_batch: 1,
+//!     ..WireLimits::default()
+//! };
+//! let mut host = WatchHost::<S>::new(1, ClockDomain::MonotonicMillis).with_limits(limits);
+//! let scope = WatchScope::Context(String::from("room-1"));
+//! let view = ("bob", 1_u64);
+//! let policy = by_visibility_label(|v: &Visibility<()>| matches!(v, Visibility::Public));
+//!
+//! // Queue holds at most 1 outbound event before overflowing to SlowConsumer.
+//! let mut queue = BoundedWatchQueue::<S>::new(1);
+//! let mut replica = RemoteReplica::<S>::new();
+//!
+//! // 1. Initial Subscribe -> Baseline flows through the subscriber queue.
+//! let req = replica.begin_request(&scope);
+//! let baseline = host.handle_request(&req, &view, &policy).unwrap();
+//! assert_eq!(queue.push(baseline), QueuePushOutcome::Enqueued);
+//! assert!(matches!(
+//!     replica.apply_event(queue.pop().unwrap(), &limits).unwrap(),
+//!     ApplyOutcome::BaselineApplied { snapshot_count: 0, .. }
+//! ));
+//!
+//! // 2. Two publications arrive while the consumer is not draining the queue.
+//! for (res, ts) in [("laptop", 100_u64), ("phone", 110)] {
+//!     host.receive(
+//!         PresenceUpdate::new(
+//!             PresenceAddress::new(
+//!                 String::from("alice"),
+//!                 String::from("room-1"),
+//!                 Some(String::from(res)),
+//!             ),
+//!             String::from("session/alice"),
+//!             Visibility::Public,
+//!             Timestamp::new(ts),
+//!             Expiry::Never,
+//!         )
+//!         .set_activity(Activity::Editing),
+//!     );
+//! }
+//!
+//! let mut cursor = replica.position().unwrap();
+//! let delta1 = host.poll(replica.generation(), &scope, &view, &policy, cursor).unwrap();
+//! if let WireWatchEvent::Delta(ref batch) = delta1 {
+//!     cursor = batch.to;
+//! }
+//! let delta2 = host.poll(replica.generation(), &scope, &view, &policy, cursor).unwrap();
+//! assert_eq!(queue.push(delta1), QueuePushOutcome::Enqueued);
+//! assert_eq!(queue.push(delta2), QueuePushOutcome::Overflowed);
+//!
+//! // 3. Consumer pops synthetic SlowConsumer resync and rebuilds on a new generation.
+//! assert_eq!(
+//!     replica.apply_event(queue.pop().unwrap(), &limits).unwrap(),
+//!     ApplyOutcome::ResyncRequired(ResyncReason::SlowConsumer)
+//! );
+//! let resubscribe = replica.begin_request(&scope);
+//! let replacement = host.handle_request(&resubscribe, &view, &policy).unwrap();
+//! assert_eq!(queue.push(replacement), QueuePushOutcome::Enqueued);
+//! assert!(matches!(
+//!     replica.apply_event(queue.pop().unwrap(), &limits).unwrap(),
+//!     ApplyOutcome::BaselineApplied { snapshot_count: 2, .. }
+//! ));
+//! assert_eq!(replica.len(), 2);
+//! ```
 
 mod async_watch;
 mod host;

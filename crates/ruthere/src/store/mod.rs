@@ -44,11 +44,13 @@ pub use visibility::{
     LabelVisibilityPolicy, VisibilityContext, VisibilityPolicy, by_visibility_label,
 };
 
-/// Outcome of publishing one [`PresenceUpdate`] into an [`InMemoryStore`].
+/// Outcome returned by [`InMemoryStore::publish`] (and
+/// [`crate::PresenceServer::receive`]) for one [`PresenceUpdate`].
 ///
 /// Separating recorded transitions from liveness-only refreshes and stale
-/// observations keeps heartbeat traffic from flooding the retained change log
-/// while preventing out-of-order updates from rewinding newer state.
+/// observations lets callers wake watchers only on [`Self::Recorded`], keep
+/// heartbeat traffic from flooding the retained change log, and prevent
+/// out-of-order updates from rewinding newer state.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PublishOutcome {
     /// The update created an entry or changed its visibility or non-liveness
@@ -98,10 +100,14 @@ impl PublishOutcome {
     }
 }
 
-/// A fully qualified key for one stored presence entry.
+/// A fully qualified key identifying one stored `(address, origin)` entry.
 ///
 /// `InMemoryStore` stores state per addressed scope and origin so concurrent
-/// publishers do not overwrite one another accidentally.
+/// publishers (such as a client and an independent supervisor) never overwrite
+/// one another. Construct a key with [`Self::new`] (or [`SchemaEntryKey`]) to
+/// pass into [`InMemoryStore::snapshot`], [`InMemoryStore::snapshot_visible`],
+/// or [`InMemoryStore::retract`]. Entry keys are also carried on
+/// [`StoreExpired::key`], [`StoreRetracted::key`], and [`StoreHidden::key`].
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PresenceEntryKey<S, C, R, I> {
     /// The addressed presence scope.
@@ -426,7 +432,33 @@ struct StoreCounters {
     compacted_changes: u64,
 }
 
-/// An in-memory store for presence updates and snapshots.
+/// An in-memory presence store owning reduction, sequencing, secondary
+/// indices, expiry execution, visibility-filtered reads, subject projections,
+/// and a retained change log.
+///
+/// Use `InMemoryStore` directly when you own presence state in-process, or
+/// wrap it in [`crate::PresenceServer`] when you want the narrower
+/// [`crate::PresenceIngress`] / [`crate::PresenceWatch`] server seam.
+///
+/// # Method Groups
+///
+/// - **Writes & lifecycle:** [`Self::publish`], [`Self::retract`],
+///   [`Self::next_expiry`], [`Self::expire`], and
+///   [`Self::compact_changes_through`].
+/// - **Raw canonical snapshots:** [`Self::snapshot`],
+///   [`Self::snapshots_for_address`], [`Self::snapshots_in_context`],
+///   [`Self::snapshots_for_subject`], [`Self::snapshots_in_scope`], plus
+///   `*_visible` variants accepting a [`VisibilityPolicy`].
+/// - **Derived subject projections:** [`Self::subject_summary_in_context`],
+///   [`Self::subject_summaries_in_context`],
+///   [`Self::subject_summaries_for_subject`], plus `*_visible` and
+///   `*_with_policy` variants.
+/// - **Retained change log:** [`Self::changes_since`],
+///   [`Self::changes_since_visible_scoped`],
+///   [`Self::changes_since_visible_scoped_bounded`], and status probes (usually
+///   driven via [`WatcherCursor`]).
+/// - **Diagnostics:** [`Self::stats`], [`Self::len`], [`Self::last_sequence`],
+///   and [`Self::retained_floor_sequence`].
 ///
 /// Entries are indexed internally by key, context, subject, address, and expiry
 /// deadline so common lookups and expiry passes avoid full-store scans while
@@ -582,6 +614,12 @@ where
 
     /// Compacts retained changes with `sequence <= through` and returns how
     /// many retained changes were removed.
+    ///
+    /// Compaction prunes only historical [`StoreChange`] records—it never
+    /// deletes active snapshots. After compaction, [`Self::retained_floor_sequence`]
+    /// advances to `through.min(self.last_sequence())`, and any [`WatcherCursor`]
+    /// positioned strictly below that floor will receive [`RetainedGap`] and
+    /// must rebuild from [`Self::snapshots_in_scope_visible`].
     pub fn compact_changes_through(&mut self, through: u64) -> usize {
         let compacted_through = through.min(self.last_sequence());
         if compacted_through <= self.retained_floor_sequence {
@@ -1343,12 +1381,15 @@ where
         .collect()
     }
 
-    /// Removes expired entries in deterministic `(deadline, insertion_order)`
-    /// order and returns how many were pruned.
+    /// Removes all entries with `deadline <= now` in deterministic
+    /// `(deadline, insertion_order)` order, appends a [`StoreChangeKind::Expired`]
+    /// record for each removed entry, and returns how many were pruned.
     ///
-    /// Ordering by expiry deadline and internal insertion order keeps assigned
-    /// sequence numbers deterministic without requiring [`Ord`] on key types,
-    /// and skips non-expiring or future entries.
+    /// `InMemoryStore` never expires entries implicitly on read; callers drive
+    /// expiry on their own clock (typically using [`Self::next_expiry`] to
+    /// schedule the next wake-up). Ordering by expiry deadline and internal
+    /// insertion order keeps assigned sequence numbers deterministic without
+    /// requiring [`Ord`] on key types, and skips non-expiring or future entries.
     pub fn expire(&mut self, now: Timestamp) -> usize {
         let mut removed_count = 0;
 

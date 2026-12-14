@@ -1,11 +1,15 @@
-# ruthere
+# `ruthere`
 
-Scoped, time-sensitive presence storage, projection, visibility filtering,
-watcher cursors, and process-local serving for Rust (`#![no_std]` + `alloc`).
+Scoped, time-sensitive presence storage, subject projections, visibility
+filtering, watcher cursors, and process-local serving for Rust
+(`#![no_std]` + `alloc`).
 
-`ruthere` re-exports [`ruthere_core`] (schemas, addresses, facets, updates,
-snapshots, and `PresenceBeacon`) alongside the `store` and `server` modules so
-most in-process applications need only one dependency:
+`ruthere` is the primary in-process crate. It re-exports all of `ruthere_core`
+(schemas, addresses, facets, updates, snapshots, and `PresenceBeacon`)
+alongside the `store` and `server` modules so most applications need only one
+dependency.
+
+## Quick Start
 
 ```toml
 [dependencies]
@@ -36,9 +40,21 @@ let outcome = store.publish(
 );
 
 assert_eq!(outcome, PublishOutcome::Recorded(1));
-assert!(store.subject_summary_in_context(&"alice", &"doc-42").is_some());
+let summary = store
+    .subject_summary_in_context(&"alice", &"doc-42")
+    .expect("alice is present in doc-42");
+assert_eq!(summary.activity, Some(Activity::Editing));
 ```
 
-For lightweight publishers that only construct updates, depend directly on
-`ruthere_core`. For versioned wire serialization and remote watch/resync
-replication across process boundaries, add `ruthere_wire`.
+## Sibling Crates
+
+- **`ruthere_core`**: dependency-free semantic vocabulary and `PresenceBeacon`
+  for lightweight publishers.
+- **`ruthere_wire`**: portable, versioned (`v1`) Serde DTOs, `WireLimits`
+  validation, and runtime-agnostic remote replication (`WatchHost`,
+  `BoundedWatchQueue`, `RemoteReplica`, `AsyncWatcher`).
+
+## Details
+
+- **MSRV:** Rust 1.88 (`#![no_std]` + `alloc`).
+- **License:** Dual-licensed under `Apache-2.0 OR MIT`.

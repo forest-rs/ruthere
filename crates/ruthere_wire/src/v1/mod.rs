@@ -3,10 +3,22 @@
 
 //! Version 1 (`v1`) portable wire representations for `ruthere`.
 //!
-//! All types in this module correspond to [`crate::PROTOCOL_VERSION_V1`].
-//! Application schemas plug into these types through [`ruthere_core::PresenceSchema`]
-//! without requiring schema marker types to implement any Serde or standard
-//! library traits.
+//! All types in this module correspond to [`crate::PROTOCOL_VERSION_V1`] and
+//! should be wrapped in [`crate::WireEnvelope::v1`] at top-level message
+//! boundaries. Application schemas plug into these types through
+//! [`ruthere_core::PresenceSchema`] without requiring schema marker types to
+//! implement any Serde or standard library traits.
+//!
+//! # Main Entry Points
+//!
+//! - **Value DTOs:** [`WireAddress`], [`WireEntryKey`], [`WireTimestamp`],
+//!   [`WireExpiry`], [`WireVisibility`], [`WireAvailability`], [`WireActivity`],
+//!   [`WireFacet`], and [`WireFacetChange`].
+//! - **State & roster DTOs:** [`WireUpdate`], [`WireSnapshot`], and
+//!   server-projected [`WireSubjectSummary`].
+//! - **Watch protocol DTOs:** [`WireWatchRequest`], [`WireWatchEvent`],
+//!   [`WireBaseline`], [`WireDeltaBatch`], [`WatchPosition`], [`ViewToken`],
+//!   and [`ResyncReason`].
 
 mod core;
 mod state;

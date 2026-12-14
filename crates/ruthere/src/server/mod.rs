@@ -3,13 +3,17 @@
 
 //! Process-local server seam for `ruthere`.
 //!
-//! `server` receives presence updates, manages expiry against an internal
-//! store, and provides watcher polling helpers. It intentionally does not own
-//! transport, authentication, or push delivery.
+//! [`PresenceServer`] wraps [`crate::InMemoryStore`] behind a compact ingest
+//! and watcher-polling facade (`receive`, `retract`, `expire`,
+//! `compact_changes_through`, `watcher_cursor*`, and `poll*`) while exposing
+//! read-only snapshot and projection queries via [`PresenceServer::store`]. It
+//! intentionally does not own transport, authentication, or push delivery.
 //!
-//! The module also exposes narrow `PresenceIngress` and `PresenceWatch`
-//! contracts for runtimes that want the current server seam without depending
-//! on the concrete `PresenceServer` type directly.
+//! Use [`PresenceServer`] when separating write-side ingest from watch-side
+//! consumers via the narrow [`PresenceIngress`] and [`PresenceWatch`] traits,
+//! or when wrapping local state in `ruthere_wire::watch::WatchHost` for
+//! cross-process replication. For simpler single-owner apps, using
+//! [`crate::InMemoryStore`] directly is equally idiomatic.
 
 use alloc::vec::Vec;
 use core::fmt::{self, Debug};
@@ -23,7 +27,13 @@ use crate::store::{
 mod traits;
 pub use traits::{PresenceIngress, PresenceWatch};
 
-/// A small process-local server over an internal in-memory store.
+/// A process-local presence server wrapping an [`InMemoryStore`].
+///
+/// Construct with [`Self::new`] (or [`Self::default`]). Implements both
+/// [`PresenceIngress`] and [`PresenceWatch`], and can be wrapped in
+/// `ruthere_wire::watch::WatchHost::from_server` when exposing presence across
+/// a process boundary. Read materialized snapshots and subject projections
+/// through [`Self::store`].
 pub struct PresenceServer<Sc>
 where
     Sc: PresenceSchema,

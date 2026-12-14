@@ -3,18 +3,21 @@
 
 //! Write-side publication helpers for `ruthere`.
 //!
-//! `beacon` owns publication ergonomics for one addressed presence source. It
-//! intentionally does not own storage, transport, background scheduling, or
-//! wall-clock access.
+//! `beacon` owns publication ergonomics for one addressed presence source
+//! ([`PresenceBeacon`] and [`ExpiryPolicy`], both re-exported at the root of
+//! `ruthere_core` and `ruthere`). It intentionally does not own storage,
+//! transport, background scheduling, or wall-clock access.
 
 use core::fmt::{self, Debug};
 use core::marker::PhantomData;
 
 use crate::{Expiry, PresenceSchema, PresenceUpdate, SchemaAddress, Timestamp, Visibility};
 
-/// Expiry policy resolved against each observation timestamp.
+/// Expiry policy resolved against each observation timestamp by
+/// [`PresenceBeacon`].
 ///
-/// `After` uses the same raw units as [`Timestamp`]. Callers decide whether
+/// Attach via [`PresenceBeacon::with_expiry_policy`]. `After` uses saturating
+/// addition in the same raw units as [`Timestamp`]; callers decide whether
 /// those units mean wall-clock milliseconds, logical ticks, or something else.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ExpiryPolicy {
@@ -183,7 +186,13 @@ where
         self
     }
 
-    /// Builds an empty update at the provided observation timestamp.
+    /// Builds an empty [`PresenceUpdate`] at `observed_at` carrying this
+    /// beacon's address, origin, visibility, and resolved expiry.
+    ///
+    /// Use `update_at` when composing explicit facet transitions without also
+    /// asserting a `LastSeen` facet, or when sending a minimal lease refresh.
+    /// Chain `set_*` / `clear_*` on the returned update before publishing it
+    /// into a store or server.
     #[must_use]
     pub fn update_at(&self, observed_at: Timestamp) -> PresenceUpdate<Sc> {
         PresenceUpdate::new(
@@ -195,8 +204,17 @@ where
         )
     }
 
-    /// Builds an update that refreshes last-seen at the provided observation
-    /// timestamp.
+    /// Builds a [`PresenceUpdate`] at `observed_at` that also asserts
+    /// `BuiltinFacet::LastSeen(observed_at)`.
+    ///
+    /// When `observed_at` is at least as new as the stored entry's
+    /// `observed_at` and neither visibility nor any non-`LastSeen` facet
+    /// changes, `ruthere::InMemoryStore::publish` coalesces this as a liveness
+    /// refresh (`PublishOutcome::Refreshed`)—extending expiry and updating
+    /// `observed_at` / `LastSeen` in place without advancing the retained
+    /// change sequence. An update whose `observed_at` is strictly older than
+    /// the stored entry returns `PublishOutcome::IgnoredStale` without
+    /// mutating state.
     #[must_use]
     pub fn heartbeat_at(&self, observed_at: Timestamp) -> PresenceUpdate<Sc> {
         self.update_at(observed_at).set_last_seen(observed_at)
