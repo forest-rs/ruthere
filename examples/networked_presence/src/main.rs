@@ -13,11 +13,6 @@
 //! - Disconnect, incremental `Resume`, and forced `RetainedGap` recovery
 //! - Dynamic permission changes (`ScopeOrPolicyChanged`) and slow-consumer recovery
 
-mod admission;
-mod client;
-mod protocol;
-mod schema;
-mod server;
 mod ui;
 
 #[cfg(test)]
@@ -25,17 +20,21 @@ mod tests;
 
 use std::sync::Arc;
 
+use example_webtransport::client::PresenceClient;
+use example_webtransport::protocol::{
+    FacetPatch, MAX_FRAME_BYTES, PublishReceiptOutcome, PublishRequest, RpcResponse,
+};
+use example_webtransport::schema::{
+    Capabilities, NetSchema, PrincipalId, ResourceId, RoomId, RoomVisibility, SessionGrant,
+};
+use example_webtransport::server::{
+    ManualClock, NetworkedPresenceServer, PresenceHub, PresenceServerOptions,
+};
 use ruthere::{Activity, Availability, WatchScope};
 use ruthere_wire::v1::{ResyncReason, WireActivity, WireAvailability, WireVisibility};
 use ruthere_wire::watch::{AsyncWatcher, WatchStepOutcome};
 use ruthere_wire::{ClockDomain, WireLimits};
 
-use crate::client::PresenceClient;
-use crate::protocol::{FacetPatch, PublishReceiptOutcome, PublishRequest, RpcResponse};
-use crate::schema::{
-    Capabilities, NetSchema, PrincipalId, ResourceId, RoomId, RoomVisibility, SessionGrant,
-};
-use crate::server::{ManualClock, NetworkedPresenceServer, PresenceHub, PresenceServerOptions};
 use crate::ui::{COLOR_BLUE, COLOR_CYAN, COLOR_GREEN, COLOR_MAGENTA, COLOR_RED, COLOR_YELLOW, Ui};
 
 #[tokio::main]
@@ -56,7 +55,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             clock_domain: ClockDomain::MonotonicMillis,
             wire_limits: WireLimits::default(),
             watch_queue_capacity: 16,
-            max_frame_bytes: protocol::MAX_FRAME_BYTES,
+            max_frame_bytes: MAX_FRAME_BYTES,
+            ..PresenceServerOptions::default()
         },
     ));
 
@@ -464,7 +464,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..WireLimits::default()
             },
             watch_queue_capacity: 1,
-            max_frame_bytes: protocol::MAX_FRAME_BYTES,
+            max_frame_bytes: MAX_FRAME_BYTES,
+            ..PresenceServerOptions::default()
         },
     ));
     slow_hub.register_token(

@@ -5,13 +5,15 @@
 //! and per-subscriber [`ruthere_wire::watch::BoundedWatchQueue`]s.
 //!
 //! All authentication, session capability checks, observation timestamps,
-//! lease durations, and visibility policy revisions are owned here at the
+//! lease durations, background lease expiry scheduling, retained-history
+//! compaction, and visibility policy revisions are owned here at the
 //! application/server layer rather than inside `ruthere`.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ruthere::{
     Activity, Availability, Expiry, PresenceAddress, PresenceEntryKey, PresenceUpdate,
@@ -29,30 +31,68 @@ use wtransport::tls::Sha256Digest;
 use wtransport::{Connection, Endpoint, Identity, ServerConfig};
 
 use crate::admission::AdmissionTracker;
-
 use crate::protocol::{
     AuthRequest, AuthResponse, FacetPatch, MAX_FRAME_BYTES, ProtocolError, PublishReceiptOutcome,
     PublishRequest, RetractRequest, RpcErrorCode, RpcResponse, StreamKind, encoded_envelope_len,
     read_envelope, write_envelope,
 };
 use crate::schema::{
-    NetSchema, ObserverViewKey, PrincipalId, RoomId, RoomVisibility, RoomVisibilityPolicy,
-    SessionGrant, StatusFacet, StatusFacetKind,
+    Capabilities, NetSchema, ObserverViewKey, PrincipalId, RoomId, RoomVisibility,
+    RoomVisibilityPolicy, SessionGrant, StatusFacet, StatusFacetKind,
 };
+
+/// Default QUIC transport keep-alive interval preserving quiet watch streams
+/// without extending application presence leases.
+pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Default QUIC transport maximum idle timeout.
+///
+/// Must stay strictly greater than [`DEFAULT_KEEP_ALIVE_INTERVAL`] so healthy
+/// idle watchers remain connected across long presence leases while dead peers
+/// still time out promptly.
+pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+static LAST_GENERATED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Generates a fresh, strictly increasing non-zero restart epoch anchored to
+/// wall-clock time so restarted servers trigger
+/// [`ResyncReason::EpochMismatch`] on reconnecting watchers rather than
+/// reusing epoch `1`.
+#[must_use]
+pub fn fresh_server_epoch() -> u64 {
+    let wall_micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |dur| {
+            u64::try_from(dur.as_micros()).unwrap_or(u64::MAX).max(1)
+        });
+    let mut current = LAST_GENERATED_EPOCH.load(Ordering::SeqCst);
+    loop {
+        let next = wall_micros.max(current.saturating_add(1));
+        match LAST_GENERATED_EPOCH.compare_exchange(
+            current,
+            next,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => current = actual,
+        }
+    }
+}
 
 /// Monotonic server clock supporting deterministic tests and walkthroughs.
 ///
 /// Guards against backward jumps with an atomic maximum update so observation
 /// timestamps never regress.
 #[derive(Debug)]
-pub(crate) struct ManualClock {
+pub struct ManualClock {
     now: AtomicU64,
 }
 
 impl ManualClock {
     /// Creates a new clock initialized at `initial`.
     #[must_use]
-    pub(crate) const fn new(initial: u64) -> Self {
+    pub const fn new(initial: u64) -> Self {
         Self {
             now: AtomicU64::new(initial),
         }
@@ -60,18 +100,18 @@ impl ManualClock {
 
     /// Returns the current server [`Timestamp`].
     #[must_use]
-    pub(crate) fn now(&self) -> Timestamp {
+    pub fn now(&self) -> Timestamp {
         Timestamp::new(self.now.load(Ordering::SeqCst))
     }
 
     /// Advances the clock to at least `target` (never moving backward).
-    pub(crate) fn advance_to(&self, target: u64) -> Timestamp {
+    pub fn advance_to(&self, target: u64) -> Timestamp {
         let prev = self.now.fetch_max(target, Ordering::SeqCst);
         Timestamp::new(prev.max(target))
     }
 
     /// Advances the clock forward by `delta`.
-    pub(crate) fn advance_by(&self, delta: u64) -> Timestamp {
+    pub fn advance_by(&self, delta: u64) -> Timestamp {
         let mut current = self.now.load(Ordering::SeqCst);
         loop {
             let next = current.saturating_add(delta);
@@ -86,22 +126,118 @@ impl ManualClock {
     }
 }
 
+/// Monotonic real-time millisecond clock backing live servers and automatic
+/// background lease expiry.
+#[derive(Debug)]
+pub struct RealTimeClock {
+    origin: Instant,
+    base: u64,
+    last: AtomicU64,
+}
+
+impl RealTimeClock {
+    /// Creates a new real-time clock anchored at `base` milliseconds.
+    #[must_use]
+    pub fn new(base: u64) -> Self {
+        Self {
+            origin: Instant::now(),
+            base,
+            last: AtomicU64::new(base),
+        }
+    }
+
+    /// Returns the current monotonic millisecond [`Timestamp`].
+    #[must_use]
+    pub fn now(&self) -> Timestamp {
+        let elapsed = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let candidate = self.base.saturating_add(elapsed);
+        let prev = self.last.fetch_max(candidate, Ordering::SeqCst);
+        Timestamp::new(prev.max(candidate))
+    }
+}
+
+impl Default for RealTimeClock {
+    fn default() -> Self {
+        Self::new(1_000)
+    }
+}
+
+/// Authoritative server clock source for [`PresenceHub`].
+#[derive(Clone, Debug)]
+pub enum PresenceClock {
+    /// Deterministic manual clock for reproducible walkthroughs and tests.
+    Manual(Arc<ManualClock>),
+    /// Monotonic real-time millisecond clock for live servers with automatic
+    /// `next_expiry()`-driven expiry scheduling.
+    RealTime(Arc<RealTimeClock>),
+}
+
+impl PresenceClock {
+    /// Returns the current server [`Timestamp`].
+    #[must_use]
+    pub fn now(&self) -> Timestamp {
+        match self {
+            Self::Manual(clock) => clock.now(),
+            Self::RealTime(clock) => clock.now(),
+        }
+    }
+
+    /// Returns `true` when this clock advances in real wall-clock time.
+    #[must_use]
+    pub const fn is_real_time(&self) -> bool {
+        matches!(self, Self::RealTime(_))
+    }
+
+    /// Returns the real-time wait duration until `deadline`, or `None` for
+    /// manually stepped clocks.
+    #[must_use]
+    pub fn duration_until(&self, deadline: Timestamp) -> Option<Duration> {
+        match self {
+            Self::Manual(_) => None,
+            Self::RealTime(clock) => {
+                let now = clock.now().get();
+                Some(Duration::from_millis(deadline.get().saturating_sub(now)))
+            }
+        }
+    }
+}
+
+impl From<Arc<ManualClock>> for PresenceClock {
+    fn from(clock: Arc<ManualClock>) -> Self {
+        Self::Manual(clock)
+    }
+}
+
+impl From<Arc<RealTimeClock>> for PresenceClock {
+    fn from(clock: Arc<RealTimeClock>) -> Self {
+        Self::RealTime(clock)
+    }
+}
+
 /// Configuration for [`PresenceHub`] and [`NetworkedPresenceServer`].
 #[derive(Clone, Debug)]
-pub(crate) struct PresenceServerOptions {
+pub struct PresenceServerOptions {
     /// Authoritative restart epoch advertised in [`ruthere_wire::v1::WatchPosition`].
-    pub(crate) epoch: u64,
+    pub epoch: u64,
     /// Server-enforced presence lease duration in clock units.
-    pub(crate) lease_duration: u64,
+    pub lease_duration: u64,
     /// Clock domain advertised on watch baselines.
-    pub(crate) clock_domain: ClockDomain,
+    pub clock_domain: ClockDomain,
     /// Wire validation and delta batching limits enforced by [`WatchHost`].
-    pub(crate) wire_limits: WireLimits,
+    pub wire_limits: WireLimits,
     /// Maximum number of queued [`WireWatchEvent`]s per connected watcher
     /// before triggering [`ruthere_wire::v1::ResyncReason::SlowConsumer`].
-    pub(crate) watch_queue_capacity: usize,
+    pub watch_queue_capacity: usize,
     /// Maximum encoded frame size in bytes enforced before allocation.
-    pub(crate) max_frame_bytes: usize,
+    pub max_frame_bytes: usize,
+    /// Optional sliding window of retained change sequences kept before
+    /// automatic compaction (`None` disables automatic compaction).
+    pub max_retained_changes: Option<u64>,
+    /// Optional QUIC transport keep-alive interval keeping quiet watch streams
+    /// alive independently of presence leases.
+    pub keep_alive_interval: Option<Duration>,
+    /// Optional QUIC transport maximum idle timeout.
+    pub max_idle_timeout: Option<Duration>,
 }
 
 impl Default for PresenceServerOptions {
@@ -113,6 +249,9 @@ impl Default for PresenceServerOptions {
             wire_limits: WireLimits::default(),
             watch_queue_capacity: 16,
             max_frame_bytes: MAX_FRAME_BYTES,
+            max_retained_changes: None,
+            keep_alive_interval: Some(DEFAULT_KEEP_ALIVE_INTERVAL),
+            max_idle_timeout: Some(DEFAULT_MAX_IDLE_TIMEOUT),
         }
     }
 }
@@ -141,10 +280,12 @@ struct HubInner {
 }
 
 /// Serialized presence state owner coordinating [`WatchHost`], authorization
-/// grants, server-side lease expiry, and per-watcher [`BoundedWatchQueue`]s.
-pub(crate) struct PresenceHub {
+/// grants, server-side lease expiry, bounded admission accounting, retained
+/// compaction, and per-watcher [`BoundedWatchQueue`]s.
+pub struct PresenceHub {
     options: PresenceServerOptions,
-    clock: Arc<ManualClock>,
+    clock: PresenceClock,
+    expiry_wakeup: Arc<Notify>,
     inner: Mutex<HubInner>,
 }
 
@@ -160,7 +301,7 @@ impl std::fmt::Debug for PresenceHub {
 impl PresenceHub {
     /// Creates a new presence hub backed by `clock` and `options`.
     #[must_use]
-    pub(crate) fn new(clock: Arc<ManualClock>, options: PresenceServerOptions) -> Self {
+    pub fn new(clock: impl Into<PresenceClock>, options: PresenceServerOptions) -> Self {
         let host =
             WatchHost::new(options.epoch, options.clock_domain).with_limits(options.wire_limits);
         let admission = AdmissionTracker::new(
@@ -170,7 +311,8 @@ impl PresenceHub {
         );
         Self {
             options,
-            clock,
+            clock: clock.into(),
+            expiry_wakeup: Arc::new(Notify::new()),
             inner: Mutex::new(HubInner {
                 host,
                 admission,
@@ -185,16 +327,42 @@ impl PresenceHub {
 
     /// Returns the active server options.
     #[must_use]
-    pub(crate) const fn options(&self) -> &PresenceServerOptions {
+    pub const fn options(&self) -> &PresenceServerOptions {
         &self.options
     }
 
+    /// Returns the server's authoritative clock source.
+    #[must_use]
+    pub const fn clock(&self) -> &PresenceClock {
+        &self.clock
+    }
+
     /// Registers a bearer `token` bound to `grant`.
-    pub(crate) fn register_token(&self, token: impl Into<String>, grant: SessionGrant) {
+    pub fn register_token(&self, token: impl Into<String>, grant: SessionGrant) {
         let mut inner = self.inner.lock().expect("hub mutex poisoned");
         let principal = grant.principal.clone();
         inner.tokens.insert(token.into(), principal.clone());
         inner.grants.insert(principal, grant);
+    }
+
+    /// Registers standard demo tokens (`tok-alice`, `tok-bob`, `tok-auditor`)
+    /// scoped to `room`.
+    pub fn register_demo_tokens(&self, room: &RoomId) {
+        self.register_token(
+            "tok-alice",
+            SessionGrant::new(PrincipalId::new("alice"), Capabilities::READ_WRITE)
+                .with_team_room(room.clone()),
+        );
+        self.register_token(
+            "tok-bob",
+            SessionGrant::new(PrincipalId::new("bob"), Capabilities::READ_WRITE)
+                .with_team_room(room.clone()),
+        );
+        self.register_token(
+            "tok-auditor",
+            SessionGrant::new(PrincipalId::new("auditor"), Capabilities::OBSERVE_ONLY)
+                .with_observable_room(room.clone()),
+        );
     }
 
     /// Mutates the authorization grant for `principal`, increments its
@@ -204,7 +372,7 @@ impl PresenceHub {
     /// Disconnected watchers for `principal` will observe the changed
     /// [`ruthere_wire::v1::ViewToken`] on their next `Resume` and automatically
     /// receive `ResyncRequired(ScopeOrPolicyChanged)`.
-    pub(crate) fn update_grant<F>(&self, principal: &PrincipalId, mutate: F) -> bool
+    pub fn update_grant<F>(&self, principal: &PrincipalId, mutate: F) -> bool
     where
         F: FnOnce(&mut SessionGrant),
     {
@@ -237,53 +405,66 @@ impl PresenceHub {
         true
     }
 
+    /// Returns the earliest scheduled lease expiry timestamp, if any.
+    #[must_use]
+    pub fn next_expiry(&self) -> Option<Timestamp> {
+        let inner = self.inner.lock().expect("hub mutex poisoned");
+        inner.host.server().next_expiry()
+    }
+
+    /// Returns the real-time wait duration until the earliest lease deadline,
+    /// or `None` when no expiring entries exist or a manual clock is in use.
+    #[must_use]
+    pub fn next_expiry_wait(&self) -> Option<Duration> {
+        let deadline = self.next_expiry()?;
+        self.clock.duration_until(deadline)
+    }
+
     /// Expires all entries whose server lease deadline has elapsed at the
     /// current server clock and fans out server-authoritative `Expired` deltas
     /// to active watchers.
-    pub(crate) fn expire_now(&self) -> usize {
+    pub fn expire_now(&self) -> usize {
         let mut inner = self.inner.lock().expect("hub mutex poisoned");
         let now = self.clock.now();
         let expired = expire_and_sync_admission_locked(&mut inner, now);
         if expired > 0 {
             fanout_deltas_locked(&mut inner, self.options.max_frame_bytes);
+            enforce_retained_window_locked(&mut inner, self.options.max_retained_changes);
         }
         expired
     }
 
     /// Compacts retained store changes with `sequence <= through`.
-    pub(crate) fn compact_changes_through(&self, through: u64) -> usize {
+    pub fn compact_changes_through(&self, through: u64) -> usize {
         let mut inner = self.inner.lock().expect("hub mutex poisoned");
         inner.host.compact_changes_through(through)
     }
 
     /// Returns the store's latest recorded change sequence.
     #[must_use]
-    pub(crate) fn last_sequence(&self) -> u64 {
+    pub fn last_sequence(&self) -> u64 {
         let inner = self.inner.lock().expect("hub mutex poisoned");
         inner.host.server().last_sequence()
     }
 
     /// Returns the store's retained floor sequence.
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn retained_floor_sequence(&self) -> u64 {
+    pub fn retained_floor_sequence(&self) -> u64 {
         let inner = self.inner.lock().expect("hub mutex poisoned");
         inner.host.server().retained_floor_sequence()
     }
 
     /// Returns the number of live entries currently stored on the server.
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn live_entry_count(&self) -> usize {
+    pub fn live_entry_count(&self) -> usize {
         let inner = self.inner.lock().expect("hub mutex poisoned");
         inner.host.stats().active_entries
     }
 
     /// Returns cumulative dropped events across all currently registered
     /// watcher queues.
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn total_dropped_watch_events(&self) -> u64 {
+    pub fn total_dropped_watch_events(&self) -> u64 {
         let inner = self.inner.lock().expect("hub mutex poisoned");
         inner
             .subscribers
@@ -293,17 +474,15 @@ impl PresenceHub {
     }
 
     /// Returns the number of currently registered watch stream subscribers.
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn subscriber_count(&self) -> usize {
+    pub fn subscriber_count(&self) -> usize {
         let inner = self.inner.lock().expect("hub mutex poisoned");
         inner.subscribers.len()
     }
 
     /// Handles a publication at an explicit observation timestamp (used in
     /// tests to verify explicit `IgnoredStale` receipts).
-    #[cfg(test)]
-    pub(crate) fn handle_publish_at(
+    pub fn handle_publish_at(
         &self,
         principal: &PrincipalId,
         req: PublishRequest,
@@ -346,11 +525,7 @@ impl PresenceHub {
     /// resulting materialized snapshot, full-store baseline, single-change
     /// delta, and room roster all remain within `WireLimits` and
     /// `max_frame_bytes`.
-    pub(crate) fn handle_publish(
-        &self,
-        principal: &PrincipalId,
-        req: PublishRequest,
-    ) -> RpcResponse {
+    pub fn handle_publish(&self, principal: &PrincipalId, req: PublishRequest) -> RpcResponse {
         let mut inner = self.inner.lock().expect("hub mutex poisoned");
         let now = self.clock.now();
         self.handle_publish_locked(&mut inner, principal, req, now)
@@ -364,11 +539,13 @@ impl PresenceHub {
         now: Timestamp,
     ) -> RpcResponse {
         let max_frame_bytes = self.options.max_frame_bytes;
+        let max_retained = self.options.max_retained_changes;
         let expired = expire_and_sync_admission_locked(inner, now);
 
         let Some(grant) = inner.grants.get(principal).cloned() else {
             if expired > 0 {
                 fanout_deltas_locked(inner, max_frame_bytes);
+                enforce_retained_window_locked(inner, max_retained);
             }
             return RpcResponse::Error {
                 code: RpcErrorCode::Unauthorized,
@@ -379,6 +556,7 @@ impl PresenceHub {
         if !grant.capabilities.publish {
             if expired > 0 {
                 fanout_deltas_locked(inner, max_frame_bytes);
+                enforce_retained_window_locked(inner, max_retained);
             }
             return RpcResponse::Error {
                 code: RpcErrorCode::Forbidden,
@@ -389,6 +567,7 @@ impl PresenceHub {
         if !grant.publishable_rooms.contains(&req.room) {
             if expired > 0 {
                 fanout_deltas_locked(inner, max_frame_bytes);
+                enforce_retained_window_locked(inner, max_retained);
             }
             return RpcResponse::Error {
                 code: RpcErrorCode::Forbidden,
@@ -405,6 +584,7 @@ impl PresenceHub {
         {
             if expired > 0 {
                 fanout_deltas_locked(inner, max_frame_bytes);
+                enforce_retained_window_locked(inner, max_retained);
             }
             return RpcResponse::Error {
                 code: RpcErrorCode::Forbidden,
@@ -471,6 +651,7 @@ impl PresenceHub {
             Err(message) => {
                 if expired > 0 {
                     fanout_deltas_locked(inner, max_frame_bytes);
+                    enforce_retained_window_locked(inner, max_retained);
                 }
                 return RpcResponse::Error {
                     code: RpcErrorCode::LimitExceeded,
@@ -483,6 +664,7 @@ impl PresenceHub {
         let (receipt_outcome, applied_expiry, sequence) = match outcome {
             PublishOutcome::Recorded(sequence) => {
                 inner.admission.commit_publish(plan);
+                self.expiry_wakeup.notify_one();
                 (
                     PublishReceiptOutcome::Recorded,
                     Some(expires_at),
@@ -491,6 +673,7 @@ impl PresenceHub {
             }
             PublishOutcome::Refreshed => {
                 inner.admission.commit_publish(plan);
+                self.expiry_wakeup.notify_one();
                 (PublishReceiptOutcome::Refreshed, Some(expires_at), None)
             }
             PublishOutcome::IgnoredStale => (PublishReceiptOutcome::IgnoredStale, None, None),
@@ -498,6 +681,7 @@ impl PresenceHub {
 
         if receipt_outcome == PublishReceiptOutcome::Recorded || expired > 0 {
             fanout_deltas_locked(inner, max_frame_bytes);
+            enforce_retained_window_locked(inner, max_retained);
         }
 
         RpcResponse::Published {
@@ -510,19 +694,17 @@ impl PresenceHub {
 
     /// Handles a session-bound [`RetractRequest`] for the authenticated
     /// principal's own resource.
-    pub(crate) fn handle_retract(
-        &self,
-        principal: &PrincipalId,
-        req: RetractRequest,
-    ) -> RpcResponse {
+    pub fn handle_retract(&self, principal: &PrincipalId, req: RetractRequest) -> RpcResponse {
         let mut inner = self.inner.lock().expect("hub mutex poisoned");
         let now = self.clock.now();
         let max_frame_bytes = self.options.max_frame_bytes;
+        let max_retained = self.options.max_retained_changes;
         let expired = expire_and_sync_admission_locked(&mut inner, now);
 
         let Some(grant) = inner.grants.get(principal).cloned() else {
             if expired > 0 {
                 fanout_deltas_locked(&mut inner, max_frame_bytes);
+                enforce_retained_window_locked(&mut inner, max_retained);
             }
             return RpcResponse::Error {
                 code: RpcErrorCode::Unauthorized,
@@ -533,6 +715,7 @@ impl PresenceHub {
         if !grant.capabilities.publish || !grant.publishable_rooms.contains(&req.room) {
             if expired > 0 {
                 fanout_deltas_locked(&mut inner, max_frame_bytes);
+                enforce_retained_window_locked(&mut inner, max_retained);
             }
             return RpcResponse::Error {
                 code: RpcErrorCode::Forbidden,
@@ -554,23 +737,22 @@ impl PresenceHub {
 
         if sequence.is_some() || expired > 0 {
             fanout_deltas_locked(&mut inner, max_frame_bytes);
+            enforce_retained_window_locked(&mut inner, max_retained);
         }
 
         RpcResponse::Retracted { sequence }
     }
 
     /// Handles a snapshot-oriented server-authoritative roster query for `room`.
-    pub(crate) fn handle_observe_roster(
-        &self,
-        principal: &PrincipalId,
-        room: &RoomId,
-    ) -> RpcResponse {
+    pub fn handle_observe_roster(&self, principal: &PrincipalId, room: &RoomId) -> RpcResponse {
         let mut inner = self.inner.lock().expect("hub mutex poisoned");
         let now = self.clock.now();
         let max_frame_bytes = self.options.max_frame_bytes;
+        let max_retained = self.options.max_retained_changes;
         let expired = expire_and_sync_admission_locked(&mut inner, now);
         if expired > 0 {
             fanout_deltas_locked(&mut inner, max_frame_bytes);
+            enforce_retained_window_locked(&mut inner, max_retained);
         }
 
         let Some(grant) = inner.grants.get(principal).cloned() else {
@@ -650,9 +832,11 @@ impl PresenceHub {
         let mut inner = self.inner.lock().expect("hub mutex poisoned");
         let now = self.clock.now();
         let max_frame_bytes = self.options.max_frame_bytes;
+        let max_retained = self.options.max_retained_changes;
         let expired = expire_and_sync_admission_locked(&mut inner, now);
         if expired > 0 {
             fanout_deltas_locked(&mut inner, max_frame_bytes);
+            enforce_retained_window_locked(&mut inner, max_retained);
         }
 
         let Some(grant) = inner.grants.get(principal).cloned() else {
@@ -744,7 +928,7 @@ impl PresenceHub {
 }
 
 /// Runs `host.expire(now)` and removes every expired entry from
-/// `inner.admission` in O(expired) time.
+/// `inner.admission` in `O(expired log n)` time.
 fn expire_and_sync_admission_locked(inner: &mut HubInner, now: Timestamp) -> usize {
     let seq_before = inner.host.server().last_sequence();
     let expired = inner.host.expire(now);
@@ -758,6 +942,16 @@ fn expire_and_sync_admission_locked(inner: &mut HubInner, now: Timestamp) -> usi
         }
     }
     expired
+}
+
+fn enforce_retained_window_locked(inner: &mut HubInner, max_retained: Option<u64>) {
+    let Some(window) = max_retained else {
+        return;
+    };
+    let last_seq = inner.host.server().last_sequence();
+    if last_seq > window {
+        let _ = inner.host.compact_changes_through(last_seq - window);
+    }
 }
 
 fn fanout_deltas_locked(inner: &mut HubInner, max_frame_bytes: usize) {
@@ -832,14 +1026,16 @@ fn drain_subscriber_deltas_locked(
     }
 }
 
-/// Running local WebTransport presence server bound to an ephemeral loopback
-/// port with a self-signed TLS certificate.
-pub(crate) struct NetworkedPresenceServer {
+/// Running WebTransport presence server with a self-signed TLS certificate,
+/// QUIC keepalive configuration, and optional `next_expiry()`-driven
+/// background expiry scheduler.
+pub struct NetworkedPresenceServer {
     addr: SocketAddr,
     cert_hash: Sha256Digest,
     hub: Arc<PresenceHub>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
+    expiry_task: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for NetworkedPresenceServer {
@@ -854,8 +1050,36 @@ impl std::fmt::Debug for NetworkedPresenceServer {
 impl NetworkedPresenceServer {
     /// Starts a new WebTransport presence server on `127.0.0.1:0` with a fresh
     /// self-signed certificate.
-    pub(crate) fn start(hub: Arc<PresenceHub>) -> Result<Self, ProtocolError> {
-        let identity = Identity::self_signed(["localhost", "127.0.0.1"])
+    pub fn start(hub: Arc<PresenceHub>) -> Result<Self, ProtocolError> {
+        Self::start_bound(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), hub, &[])
+    }
+
+    /// Starts a new WebTransport presence server bound to `bind_addr` with
+    /// optional additional Subject Alternative Names on the generated
+    /// self-signed certificate.
+    pub fn start_bound(
+        bind_addr: SocketAddr,
+        hub: Arc<PresenceHub>,
+        extra_sans: &[String],
+    ) -> Result<Self, ProtocolError> {
+        let mut sans: Vec<String> = vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+        ];
+        if !bind_addr.ip().is_unspecified() && !bind_addr.ip().is_loopback() {
+            let bind_str = bind_addr.ip().to_string();
+            if !sans.contains(&bind_str) {
+                sans.push(bind_str);
+            }
+        }
+        for san in extra_sans {
+            if !sans.contains(san) {
+                sans.push(san.clone());
+            }
+        }
+        let san_refs: Vec<&str> = sans.iter().map(String::as_str).collect();
+        let identity = Identity::self_signed(san_refs)
             .map_err(|err| ProtocolError::Io(format!("self-signed certificate error: {err}")))?;
         let cert_hash = identity
             .certificate_chain()
@@ -864,11 +1088,13 @@ impl NetworkedPresenceServer {
             .ok_or_else(|| ProtocolError::Io("empty certificate chain".to_owned()))?
             .hash();
 
-        let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let config = ServerConfig::builder()
+        let builder = ServerConfig::builder()
             .with_bind_address(bind_addr)
             .with_identity(identity)
-            .build();
+            .keep_alive_interval(hub.options().keep_alive_interval)
+            .max_idle_timeout(hub.options().max_idle_timeout)
+            .map_err(|err| ProtocolError::Io(format!("invalid max_idle_timeout: {err:?}")))?;
+        let config = builder.build();
         let endpoint = Endpoint::server(config)
             .map_err(|err| ProtocolError::Io(format!("WebTransport bind error: {err}")))?;
         let addr = endpoint
@@ -897,31 +1123,62 @@ impl NetworkedPresenceServer {
             }
         });
 
+        let expiry_task = if hub.clock().is_real_time() {
+            let expiry_hub = Arc::clone(&hub);
+            let mut expiry_shutdown = shutdown_tx.subscribe();
+            Some(tokio::spawn(async move {
+                run_expiry_scheduler(expiry_hub, &mut expiry_shutdown).await;
+            }))
+        } else {
+            None
+        };
+
         Ok(Self {
             addr,
             cert_hash,
             hub,
             shutdown_tx,
             accept_task: Some(accept_task),
+            expiry_task,
         })
     }
 
-    /// Returns the `https://127.0.0.1:<port>` WebTransport URL for clients.
+    /// Returns the actual bound socket address.
     #[must_use]
-    pub(crate) fn url(&self) -> String {
-        format!("https://127.0.0.1:{}", self.addr.port())
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns a directly dialable WebTransport URL for this server (mapping
+    /// wildcard binds `0.0.0.0` / `::` to loopback `127.0.0.1` / `[::1]`).
+    #[must_use]
+    pub fn url(&self) -> String {
+        match self.addr.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => {
+                format!("https://127.0.0.1:{}", self.addr.port())
+            }
+            IpAddr::V4(v4) => format!("https://{v4}:{}", self.addr.port()),
+            IpAddr::V6(v6) if v6.is_unspecified() => {
+                format!("https://[::1]:{}", self.addr.port())
+            }
+            IpAddr::V6(v6) => format!("https://[{v6}]:{}", self.addr.port()),
+        }
     }
 
     /// Returns the SHA-256 certificate digest for client certificate pinning.
     #[must_use]
-    pub(crate) fn cert_hash(&self) -> Sha256Digest {
+    pub fn cert_hash(&self) -> Sha256Digest {
         self.cert_hash.clone()
     }
 
-    /// Stops accepting new connections and terminates active stream tasks.
-    pub(crate) async fn shutdown(mut self) {
+    /// Stops accepting new connections, stops the background expiry scheduler,
+    /// and terminates active stream tasks.
+    pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.accept_task.take() {
+            let _ = task.await;
+        }
+        if let Some(task) = self.expiry_task.take() {
             let _ = task.await;
         }
     }
@@ -930,6 +1187,55 @@ impl NetworkedPresenceServer {
 impl Drop for NetworkedPresenceServer {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Drives background lease expiry from [`PresenceHub::next_expiry_wait`] so
+/// silent lease expiration reaches idle watchers without waiting for incoming
+/// client traffic.
+async fn run_expiry_scheduler(hub: Arc<PresenceHub>, shutdown_rx: &mut watch::Receiver<bool>) {
+    let wakeup = Arc::clone(&hub.expiry_wakeup);
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        // Register the notification listener before reading `next_expiry_wait`
+        // so publications racing with this check never lose a wakeup.
+        let notified = wakeup.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        match hub.next_expiry_wait() {
+            Some(Duration::ZERO) => {
+                let _ = hub.expire_now();
+            }
+            Some(delay) => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    () = &mut notified => {}
+                    () = tokio::time::sleep(delay) => {
+                        let _ = hub.expire_now();
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    () = &mut notified => {}
+                }
+            }
+        }
     }
 }
 

@@ -1,0 +1,18 @@
+[package]
+name = "lan_presence"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+example_webtransport = { path = "../example_webtransport" }
+mdns-sd = "0.23"
+ruthere.workspace = true
+ruthere_wire.workspace = true
+tokio = { features = ["macros", "rt-multi-thread", "signal", "time"], version = "1.45.1" }
+
+[lints]
+workspace = true

@@ -87,6 +87,7 @@ cargo run -p associated_resource_flow
 cargo run -p human_agent_workspace
 cargo run -p supervised_worker_fleet
 cargo run -p networked_presence
+cargo run -p lan_presence
 ```
 
 ## Extension Points
