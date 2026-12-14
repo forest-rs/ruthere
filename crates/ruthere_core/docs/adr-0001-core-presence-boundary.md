@@ -21,7 +21,8 @@ state. It does not own watcher identity, subscription delivery, store sequencing
 
 The initial public surface uses:
 
-- generic keys supplied by the embedding application
+- a `PresenceSchema` trait bundling the six application-defined axes (`Subject`, `Context`, `Resource`, `Origin`, `Visibility`, `Extension`) for full-axis types (`PresenceUpdate`, `PresenceSnapshot`, and outer store/server/beacon/policy types), paired with an inline `Schema<S, C, R, I, V, E = Never>` adapter for quick prototypes and tests
+- direct generic parameters on smaller coordinate and facet primitives (`PresenceAddress<S, C, R>`, `Visibility<V>`, `PresenceFacet<E>`, `FacetChange<E>`) so standalone construction infers cleanly without naming a schema
 - closed built-in facets for the common path
 - a generic extension facet slot for caller-defined facts
 - explicit timestamps and expiry labels
@@ -46,6 +47,7 @@ The initial public surface intentionally does not include:
 4. Visibility in core is a label, not a policy decision.
 5. Updates are append-like semantic inputs; sequencing belongs to stores.
 6. Snapshots retain extension facets rather than flattening down to built-ins only.
+7. Types parameterized by `PresenceSchema` derive standard trait bounds (`Clone`, `Debug`, `PartialEq`, `Eq`, `Hash`, `Send`, `Sync`) from the schema's associated types rather than requiring derives on the schema marker type itself.
 
 ## Consequences
 

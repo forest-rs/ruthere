@@ -12,8 +12,8 @@ use std::{
 
 use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
 use ruthere_core::{
-    Activity, Availability, BuiltinFacet, FacetChange, PresenceAddress, PresenceFacet, Timestamp,
-    Visibility,
+    Activity, Availability, BuiltinFacet, FacetChange, Never, PresenceAddress, PresenceFacet,
+    PresenceSchema, Timestamp, Visibility,
 };
 use ruthere_server::{
     PresenceServer, StoreChange, StoreChangeKind, VisibilityPolicy, WatcherCursor,
@@ -33,17 +33,20 @@ struct ResourceId(&'static str);
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct OriginId(&'static str);
 
-type Server = PresenceServer<SubjectId, ContextId, ResourceId, OriginId, &'static str>;
-type SummaryView = ruthere_store::SubjectPresenceSummary<
-    SubjectId,
-    ContextId,
-    ResourceId,
-    OriginId,
-    &'static str,
-    ruthere_core::Never,
->;
-type Change =
-    StoreChange<SubjectId, ContextId, ResourceId, OriginId, &'static str, ruthere_core::Never>;
+struct DocSchema;
+
+impl PresenceSchema for DocSchema {
+    type Subject = SubjectId;
+    type Context = ContextId;
+    type Resource = ResourceId;
+    type Origin = OriginId;
+    type Visibility = &'static str;
+    type Extension = Never;
+}
+
+type Server = PresenceServer<DocSchema>;
+type SummaryView = ruthere_store::SubjectPresenceSummary<DocSchema>;
+type Change = StoreChange<DocSchema>;
 
 const COLOR_BLUE: u8 = 34;
 const COLOR_CYAN: u8 = 36;
@@ -299,7 +302,7 @@ fn poll_viewer<P>(
     cursor: &mut WatcherCursor,
     visibility: &P,
 ) where
-    P: VisibilityPolicy<SubjectId, ContextId, ResourceId, OriginId, &'static str>,
+    P: VisibilityPolicy<DocSchema>,
 {
     let before = cursor.sequence();
 
@@ -483,7 +486,7 @@ fn summary_sort_key(left: &SummaryView, right: &SummaryView) -> core::cmp::Order
     left.subject.cmp(&right.subject)
 }
 
-fn describe_changes(changes: &[FacetChange<ruthere_core::Never>]) -> String {
+fn describe_changes(changes: &[FacetChange<Never>]) -> String {
     let mut description = String::new();
 
     for (index, change) in changes.iter().enumerate() {
@@ -513,7 +516,7 @@ fn describe_changes(changes: &[FacetChange<ruthere_core::Never>]) -> String {
     description
 }
 
-fn clear_kind_label(kind: &ruthere_core::PresenceFacetKind<ruthere_core::Never>) -> &'static str {
+fn clear_kind_label(kind: &ruthere_core::PresenceFacetKind<Never>) -> &'static str {
     match kind {
         ruthere_core::PresenceFacetKind::Builtin(ruthere_core::BuiltinFacetKind::Availability) => {
             "availability"

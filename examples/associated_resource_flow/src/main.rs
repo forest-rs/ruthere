@@ -6,8 +6,8 @@
 use core::cmp::Ordering;
 
 use ruthere_core::{
-    Activity, Availability, ExtensionFacet, PresenceAddress, PresenceSnapshot, PresenceUpdate,
-    Timestamp, Visibility,
+    Activity, Availability, ExtensionFacet, PresenceAddress, PresenceSchema, PresenceSnapshot,
+    PresenceUpdate, Timestamp, Visibility,
 };
 use ruthere_store::{InMemoryStore, SubjectPresenceSummary, by_visibility_label};
 
@@ -71,11 +71,20 @@ impl ExtensionFacet for ExampleFacet {
     }
 }
 
-type Store = InMemoryStore<SubjectId, ContextId, ResourceId, OriginId, &'static str, ExampleFacet>;
-type Snapshot =
-    PresenceSnapshot<SubjectId, ContextId, ResourceId, OriginId, &'static str, ExampleFacet>;
-type Summary =
-    SubjectPresenceSummary<SubjectId, ContextId, ResourceId, OriginId, &'static str, ExampleFacet>;
+struct TravelSchema;
+
+impl PresenceSchema for TravelSchema {
+    type Subject = SubjectId;
+    type Context = ContextId;
+    type Resource = ResourceId;
+    type Origin = OriginId;
+    type Visibility = &'static str;
+    type Extension = ExampleFacet;
+}
+
+type Store = InMemoryStore<TravelSchema>;
+type Snapshot = PresenceSnapshot<TravelSchema>;
+type Summary = SubjectPresenceSummary<TravelSchema>;
 
 fn main() {
     let mut store = Store::new();

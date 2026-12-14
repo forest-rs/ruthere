@@ -9,9 +9,10 @@
 //! source. It intentionally does not own storage, transport, background
 //! scheduling, or wall-clock access.
 
+use core::fmt::{self, Debug};
 use core::marker::PhantomData;
 
-use ruthere_core::{ExtensionFacet, Never, PresenceAddress, PresenceUpdate, Timestamp, Visibility};
+use ruthere_core::{PresenceSchema, PresenceUpdate, SchemaAddress, Timestamp, Visibility};
 
 /// Expiry policy resolved against each observation timestamp.
 ///
@@ -49,10 +50,12 @@ impl ExpiryPolicy {
 /// ```
 /// use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
 /// use ruthere_core::{
-///     Activity, Availability, PresenceAddress, Timestamp, Visibility,
+///     Activity, Availability, PresenceAddress, Schema, Timestamp, Visibility,
 /// };
 ///
-/// let beacon = PresenceBeacon::new(
+/// type DocSchema = Schema<&'static str, &'static str, &'static str, &'static str, &'static str>;
+///
+/// let beacon = PresenceBeacon::<DocSchema>::new(
 ///     PresenceAddress::new("alice", "doc-42", Some("browser-tab")),
 ///     "session/browser",
 /// )
@@ -66,68 +69,99 @@ impl ExpiryPolicy {
 ///
 /// assert_eq!(update.observed_at, Timestamp::new(100));
 /// ```
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PresenceBeacon<S, C, R, I, V, E = Never>
+pub struct PresenceBeacon<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
-    address: PresenceAddress<S, C, R>,
-    origin: I,
-    visibility: Visibility<V>,
+    address: SchemaAddress<Sc>,
+    origin: Sc::Origin,
+    visibility: Visibility<Sc::Visibility>,
     expiry_policy: ExpiryPolicy,
-    extension: PhantomData<fn() -> E>,
+    schema: PhantomData<fn() -> Sc>,
 }
 
-impl<S, C, R, I, V> PresenceBeacon<S, C, R, I, V, Never> {
-    /// Creates a beacon for one addressed source without extension facets.
-    ///
-    /// New beacons default to public visibility and never-expiring updates.
-    #[must_use]
-    pub fn new(address: PresenceAddress<S, C, R>, origin: I) -> Self {
+impl<Sc> Clone for PresenceBeacon<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
         Self {
-            address,
-            origin,
-            visibility: Visibility::Public,
-            expiry_policy: ExpiryPolicy::Never,
-            extension: PhantomData,
+            address: self.address.clone(),
+            origin: self.origin.clone(),
+            visibility: self.visibility.clone(),
+            expiry_policy: self.expiry_policy,
+            schema: PhantomData,
         }
     }
 }
 
-impl<S, C, R, I, V, E> PresenceBeacon<S, C, R, I, V, E>
+impl<Sc> Debug for PresenceBeacon<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
 {
-    /// Creates a beacon for one addressed source with an explicit extension
-    /// facet type.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PresenceBeacon")
+            .field("address", &self.address)
+            .field("origin", &self.origin)
+            .field("visibility", &self.visibility)
+            .field("expiry_policy", &self.expiry_policy)
+            .finish()
+    }
+}
+
+impl<Sc> PartialEq for PresenceBeacon<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.address == other.address
+            && self.origin == other.origin
+            && self.visibility == other.visibility
+            && self.expiry_policy == other.expiry_policy
+    }
+}
+
+impl<Sc> Eq for PresenceBeacon<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Eq,
+{
+}
+
+impl<Sc> PresenceBeacon<Sc>
+where
+    Sc: PresenceSchema,
+{
+    /// Creates a beacon for one addressed source.
     ///
     /// New beacons default to public visibility and never-expiring updates.
     #[must_use]
-    pub fn new_typed(address: PresenceAddress<S, C, R>, origin: I) -> Self {
+    pub fn new(address: SchemaAddress<Sc>, origin: Sc::Origin) -> Self {
         Self {
             address,
             origin,
             visibility: Visibility::Public,
             expiry_policy: ExpiryPolicy::Never,
-            extension: PhantomData,
+            schema: PhantomData,
         }
     }
 
     /// Returns the configured address.
     #[must_use]
-    pub const fn address(&self) -> &PresenceAddress<S, C, R> {
+    pub const fn address(&self) -> &SchemaAddress<Sc> {
         &self.address
     }
 
     /// Returns the configured origin.
     #[must_use]
-    pub const fn origin(&self) -> &I {
+    pub const fn origin(&self) -> &Sc::Origin {
         &self.origin
     }
 
     /// Returns the configured visibility.
     #[must_use]
-    pub const fn visibility(&self) -> &Visibility<V> {
+    pub const fn visibility(&self) -> &Visibility<Sc::Visibility> {
         &self.visibility
     }
 
@@ -139,7 +173,7 @@ where
 
     /// Replaces the configured visibility.
     #[must_use]
-    pub fn with_visibility(mut self, visibility: Visibility<V>) -> Self {
+    pub fn with_visibility(mut self, visibility: Visibility<Sc::Visibility>) -> Self {
         self.visibility = visibility;
         self
     }
@@ -153,14 +187,7 @@ where
 
     /// Builds an empty update at the provided observation timestamp.
     #[must_use]
-    pub fn update_at(&self, observed_at: Timestamp) -> PresenceUpdate<S, C, R, I, V, E>
-    where
-        S: Clone,
-        C: Clone,
-        R: Clone,
-        I: Clone,
-        V: Clone,
-    {
+    pub fn update_at(&self, observed_at: Timestamp) -> PresenceUpdate<Sc> {
         PresenceUpdate::new(
             self.address.clone(),
             self.origin.clone(),
@@ -173,14 +200,7 @@ where
     /// Builds an update that refreshes last-seen at the provided observation
     /// timestamp.
     #[must_use]
-    pub fn heartbeat_at(&self, observed_at: Timestamp) -> PresenceUpdate<S, C, R, I, V, E>
-    where
-        S: Clone,
-        C: Clone,
-        R: Clone,
-        I: Clone,
-        V: Clone,
-    {
+    pub fn heartbeat_at(&self, observed_at: Timestamp) -> PresenceUpdate<Sc> {
         self.update_at(observed_at).set_last_seen(observed_at)
     }
 }
@@ -190,8 +210,11 @@ mod tests {
     use super::{ExpiryPolicy, PresenceBeacon};
     use ruthere_core::{
         Activity, Availability, BuiltinFacet, Expiry, ExtensionFacet, FacetChange, PresenceAddress,
-        PresenceFacet, PresenceFacetKind, Timestamp, Visibility,
+        PresenceFacet, PresenceFacetKind, Schema, Timestamp, Visibility,
     };
+
+    type PlainSchema = Schema<u64, u64, u64, u64, &'static str>;
+    type DemoSchema = Schema<u64, u64, u64, u64, (), DemoFacet>;
 
     #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     enum DemoFacet {
@@ -227,10 +250,7 @@ mod tests {
 
     #[test]
     fn beacon_defaults_to_public_never_expiring_updates() {
-        let beacon = PresenceBeacon::<u64, u64, u64, u64, &'static str>::new(
-            PresenceAddress::new(7, 9, Some(3)),
-            11,
-        );
+        let beacon = PresenceBeacon::<PlainSchema>::new(PresenceAddress::new(7, 9, Some(3)), 11);
 
         let update = beacon.update_at(Timestamp::new(100));
 
@@ -245,12 +265,9 @@ mod tests {
 
     #[test]
     fn beacon_heartbeat_uses_configured_visibility_and_policy() {
-        let beacon = PresenceBeacon::<u64, u64, u64, u64, &'static str>::new(
-            PresenceAddress::new(7, 9, Some(3)),
-            11,
-        )
-        .with_visibility(Visibility::Restricted("members"))
-        .with_expiry_policy(ExpiryPolicy::After(60));
+        let beacon = PresenceBeacon::<PlainSchema>::new(PresenceAddress::new(7, 9, Some(3)), 11)
+            .with_visibility(Visibility::Restricted("members"))
+            .with_expiry_policy(ExpiryPolicy::After(60));
 
         let update = beacon.heartbeat_at(Timestamp::new(100));
 
@@ -265,11 +282,8 @@ mod tests {
 
     #[test]
     fn beacon_updates_compose_with_core_update_helpers() {
-        let beacon = PresenceBeacon::<u64, u64, u64, u64, (), DemoFacet>::new_typed(
-            PresenceAddress::new(7, 9, Some(3)),
-            11,
-        )
-        .with_expiry_policy(ExpiryPolicy::After(60));
+        let beacon = PresenceBeacon::<DemoSchema>::new(PresenceAddress::new(7, 9, Some(3)), 11)
+            .with_expiry_policy(ExpiryPolicy::After(60));
 
         let update = beacon
             .heartbeat_at(Timestamp::new(100))

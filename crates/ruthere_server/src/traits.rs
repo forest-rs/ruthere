@@ -3,11 +3,11 @@
 
 use alloc::vec::Vec;
 
-use ruthere_core::{ExtensionFacet, Never, PresenceUpdate, Timestamp};
+use ruthere_core::{PresenceSchema, PresenceUpdate, Timestamp};
 
 use crate::{
-    PresenceEntryKey, PublishOutcome, RetainedChanges, RetainedStatus, VisibilityPolicy,
-    WatchScope, WatcherCursor,
+    PublishOutcome, RetainedChanges, RetainedStatus, SchemaEntryKey, SchemaWatchScope,
+    VisibilityPolicy, WatcherCursor,
 };
 
 /// Write-side ingest and lifecycle contract for a presence server.
@@ -15,16 +15,16 @@ use crate::{
 /// This trait captures the narrow "server receives updates and advances local
 /// lifecycle state" seam without taking ownership of transport, auth, or
 /// richer query behavior.
-pub trait PresenceIngress<S, C, R, I, V, E = Never>
+pub trait PresenceIngress<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     /// Receives one presence update and returns its [`PublishOutcome`].
-    fn receive(&mut self, update: PresenceUpdate<S, C, R, I, V, E>) -> PublishOutcome;
+    fn receive(&mut self, update: PresenceUpdate<Sc>) -> PublishOutcome;
 
     /// Explicitly removes a stored entry before expiry, returning the assigned
     /// server-local sequence when an active entry existed.
-    fn retract(&mut self, key: &PresenceEntryKey<S, C, R, I>) -> Option<u64>;
+    fn retract(&mut self, key: &SchemaEntryKey<Sc>) -> Option<u64>;
 
     /// Returns the most recently assigned server-local sequence.
     fn last_sequence(&self) -> u64;
@@ -35,7 +35,7 @@ where
     /// Receives multiple presence updates and returns each [`PublishOutcome`].
     fn receive_all<It>(&mut self, updates: It) -> Vec<PublishOutcome>
     where
-        It: IntoIterator<Item = PresenceUpdate<S, C, R, I, V, E>>,
+        It: IntoIterator<Item = PresenceUpdate<Sc>>,
     {
         updates
             .into_iter()
@@ -48,9 +48,9 @@ where
 ///
 /// This trait captures retained-change polling over server-local watcher
 /// cursors without implying push delivery or observer identity.
-pub trait PresenceWatch<S, C, R, I, V, E = Never>
+pub trait PresenceWatch<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     /// Returns a watcher cursor that starts at the current retained-log floor.
     fn watcher_cursor(&self) -> WatcherCursor;
@@ -65,11 +65,11 @@ where
     /// cursor.
     fn pending_status_visible<P>(&self, cursor: WatcherCursor, visibility: &P) -> RetainedStatus
     where
-        P: VisibilityPolicy<S, C, R, I, V>;
+        P: VisibilityPolicy<Sc>;
 
     /// Drains retained changes beyond the cursor and advances it to the
     /// server's current sequence tail, or returns a retained-gap error.
-    fn poll(&self, cursor: &mut WatcherCursor) -> RetainedChanges<S, C, R, I, V, E>;
+    fn poll(&self, cursor: &mut WatcherCursor) -> RetainedChanges<Sc>;
 
     /// Drains retained visible changes beyond the cursor and advances it to
     /// the server's current sequence tail, or returns a retained-gap error.
@@ -77,20 +77,16 @@ where
     /// A cursor tracks one logical visibility view; widening visibility
     /// permissions requires rebuilding baseline state before continuing
     /// incremental polling.
-    fn poll_visible<P>(
-        &self,
-        cursor: &mut WatcherCursor,
-        visibility: &P,
-    ) -> RetainedChanges<S, C, R, I, V, E>
+    fn poll_visible<P>(&self, cursor: &mut WatcherCursor, visibility: &P) -> RetainedChanges<Sc>
     where
-        P: VisibilityPolicy<S, C, R, I, V>;
+        P: VisibilityPolicy<Sc>;
 
     /// Returns the retained-log status for changes matching `scope` at one
     /// watcher cursor.
     fn pending_status_scoped(
         &self,
         cursor: WatcherCursor,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
     ) -> RetainedStatus;
 
     /// Returns the retained-log status for visible changes matching `scope` at
@@ -98,11 +94,11 @@ where
     fn pending_status_visible_scoped<P>(
         &self,
         cursor: WatcherCursor,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
         visibility: &P,
     ) -> RetainedStatus
     where
-        P: VisibilityPolicy<S, C, R, I, V>;
+        P: VisibilityPolicy<Sc>;
 
     /// Drains retained changes matching `scope` beyond the cursor and advances
     /// it to the server's current sequence tail, or returns a retained-gap
@@ -113,8 +109,8 @@ where
     fn poll_scoped(
         &self,
         cursor: &mut WatcherCursor,
-        scope: &WatchScope<S, C>,
-    ) -> RetainedChanges<S, C, R, I, V, E>;
+        scope: &SchemaWatchScope<Sc>,
+    ) -> RetainedChanges<Sc>;
 
     /// Drains retained visible changes matching `scope` beyond the cursor and
     /// advances it to the server's current sequence tail, or returns a
@@ -126,9 +122,9 @@ where
     fn poll_visible_scoped<P>(
         &self,
         cursor: &mut WatcherCursor,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
         visibility: &P,
-    ) -> RetainedChanges<S, C, R, I, V, E>
+    ) -> RetainedChanges<Sc>
     where
-        P: VisibilityPolicy<S, C, R, I, V>;
+        P: VisibilityPolicy<Sc>;
 }

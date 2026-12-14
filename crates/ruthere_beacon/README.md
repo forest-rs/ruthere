@@ -14,10 +14,12 @@ server behavior.
 ```rust
 use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
 use ruthere_core::{
-    Activity, Availability, PresenceAddress, Timestamp, Visibility,
+    Activity, Availability, PresenceAddress, Schema, Timestamp, Visibility,
 };
 
-let beacon = PresenceBeacon::new(
+type DocSchema = Schema<&'static str, &'static str, &'static str, &'static str, &'static str>;
+
+let beacon = PresenceBeacon::<DocSchema>::new(
     PresenceAddress::new("alice", "doc-42", Some("browser-tab")),
     "session/browser",
 )

@@ -22,17 +22,19 @@ The richer store-backed read model intentionally remains on the concrete
 
 ```rust
 use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
-use ruthere_core::{PresenceAddress, Timestamp, Visibility};
+use ruthere_core::{PresenceAddress, Schema, Timestamp, Visibility};
 use ruthere_server::{PresenceServer, PublishOutcome};
 
-let beacon = PresenceBeacon::new(
+type DocSchema = Schema<&'static str, &'static str, &'static str, &'static str, &'static str>;
+
+let beacon = PresenceBeacon::<DocSchema>::new(
     PresenceAddress::new("alice", "doc-42", Some("browser-tab")),
     "session/browser",
 )
 .with_visibility(Visibility::Restricted("doc-members"))
 .with_expiry_policy(ExpiryPolicy::After(60));
 
-let mut server = PresenceServer::<&str, &str, &str, &str, &str>::new();
+let mut server = PresenceServer::<DocSchema>::new();
 let outcome = server.receive(beacon.heartbeat_at(Timestamp::new(100)));
 
 assert_eq!(outcome, PublishOutcome::Recorded(1));

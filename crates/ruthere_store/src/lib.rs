@@ -17,6 +17,8 @@ use alloc::{
     collections::{BTreeSet, VecDeque},
     vec::Vec,
 };
+use core::fmt::{self, Debug};
+use core::marker::PhantomData;
 use hashbrown::{HashMap, HashSet, hash_map::Entry};
 mod change;
 mod cursor;
@@ -36,10 +38,11 @@ use projection::{
 };
 pub use retained::{RetainedGap, RetainedResult, RetainedStatus};
 use ruthere_core::{
-    BuiltinFacet, Expiry, ExtensionFacet, FacetChange, Never, PresenceAddress, PresenceFacet,
-    PresenceFacetKind, PresenceKey, PresenceSnapshot, PresenceUpdate, Timestamp, Visibility,
+    BuiltinFacet, Expiry, ExtensionFacet, FacetChange, PresenceAddress, PresenceFacet,
+    PresenceFacetKind, PresenceSchema, PresenceSnapshot, PresenceUpdate, SchemaAddress, Timestamp,
+    Visibility,
 };
-pub use scope::WatchScope;
+pub use scope::{SchemaWatchScope, WatchScope};
 pub use stats::StoreStats;
 pub use visibility::{
     LabelVisibilityPolicy, VisibilityContext, VisibilityPolicy, by_visibility_label,
@@ -119,9 +122,16 @@ impl<S, C, R, I> PresenceEntryKey<S, C, R, I> {
     }
 }
 
+/// Convenience alias for the [`PresenceEntryKey`] of a [`PresenceSchema`].
+pub type SchemaEntryKey<Sc> = PresenceEntryKey<
+    <Sc as PresenceSchema>::Subject,
+    <Sc as PresenceSchema>::Context,
+    <Sc as PresenceSchema>::Resource,
+    <Sc as PresenceSchema>::Origin,
+>;
+
 /// A retained-log change query over one store.
-pub type RetainedChanges<S, C, R, I, V, E = Never> =
-    RetainedResult<Vec<StoreChange<S, C, R, I, V, E>>>;
+pub type RetainedChanges<Sc> = RetainedResult<Vec<StoreChange<Sc>>>;
 
 #[derive(Clone, Debug)]
 struct SnapshotState<V, E>
@@ -306,31 +316,108 @@ where
     }
 }
 
-#[derive(Clone, Debug)]
-struct VisibilityTransition<S, C, R, I, V, E>
+struct VisibilityTransition<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
-    previous_visibility: Visibility<V>,
-    materialized_snapshot: PresenceSnapshot<S, C, R, I, V, E>,
+    previous_visibility: Visibility<Sc::Visibility>,
+    materialized_snapshot: PresenceSnapshot<Sc>,
 }
 
-#[derive(Clone, Debug)]
-struct RetainedChange<S, C, R, I, V, E>
+impl<Sc> Clone for VisibilityTransition<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
-    change: StoreChange<S, C, R, I, V, E>,
-    visibility_transition: Option<VisibilityTransition<S, C, R, I, V, E>>,
+    fn clone(&self) -> Self {
+        Self {
+            previous_visibility: self.previous_visibility.clone(),
+            materialized_snapshot: self.materialized_snapshot.clone(),
+        }
+    }
 }
 
-#[derive(Clone, Debug)]
-struct StoredEntry<S, C, R, I, V, E>
+impl<Sc> Debug for VisibilityTransition<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+    Sc::Extension: Debug,
 {
-    key: PresenceEntryKey<S, C, R, I>,
-    state: SnapshotState<V, E>,
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VisibilityTransition")
+            .field("previous_visibility", &self.previous_visibility)
+            .field("materialized_snapshot", &self.materialized_snapshot)
+            .finish()
+    }
+}
+
+struct RetainedChange<Sc>
+where
+    Sc: PresenceSchema,
+{
+    change: StoreChange<Sc>,
+    visibility_transition: Option<VisibilityTransition<Sc>>,
+}
+
+impl<Sc> Clone for RetainedChange<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        Self {
+            change: self.change.clone(),
+            visibility_transition: self.visibility_transition.clone(),
+        }
+    }
+}
+
+impl<Sc> Debug for RetainedChange<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+    Sc::Extension: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetainedChange")
+            .field("change", &self.change)
+            .field("visibility_transition", &self.visibility_transition)
+            .finish()
+    }
+}
+
+struct StoredEntry<Sc>
+where
+    Sc: PresenceSchema,
+{
+    key: SchemaEntryKey<Sc>,
+    state: SnapshotState<Sc::Visibility, Sc::Extension>,
+    schema: PhantomData<fn() -> Sc>,
+}
+
+impl<Sc> Clone for StoredEntry<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            state: self.state.clone(),
+            schema: PhantomData,
+        }
+    }
+}
+
+impl<Sc> Debug for StoredEntry<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+    Sc::Extension: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredEntry")
+            .field("key", &self.key)
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -349,37 +436,70 @@ struct StoreCounters {
 /// deadline so common lookups and expiry passes avoid full-store scans while
 /// keeping read and expiry order deterministic. Empty index buckets are pruned
 /// when entries are removed.
-#[derive(Clone, Debug)]
-pub struct InMemoryStore<S, C, R, I, V, E = Never>
+pub struct InMemoryStore<Sc>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    R: PresenceKey,
-    I: PresenceKey,
-    V: Clone + PartialEq,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     next_sequence: u64,
     next_entry_id: u64,
     retained_floor_sequence: u64,
-    changes: VecDeque<RetainedChange<S, C, R, I, V, E>>,
-    entries: HashMap<u64, StoredEntry<S, C, R, I, V, E>>,
-    key_to_id: HashMap<PresenceEntryKey<S, C, R, I>, u64>,
-    by_context: HashMap<C, BTreeSet<u64>>,
-    by_subject: HashMap<S, BTreeSet<u64>>,
-    by_address: HashMap<PresenceAddress<S, C, R>, BTreeSet<u64>>,
+    changes: VecDeque<RetainedChange<Sc>>,
+    entries: HashMap<u64, StoredEntry<Sc>>,
+    key_to_id: HashMap<SchemaEntryKey<Sc>, u64>,
+    by_context: HashMap<Sc::Context, BTreeSet<u64>>,
+    by_subject: HashMap<Sc::Subject, BTreeSet<u64>>,
+    by_address: HashMap<SchemaAddress<Sc>, BTreeSet<u64>>,
     by_expiry: BTreeSet<(Timestamp, u64)>,
     counters: StoreCounters,
 }
 
-impl<S, C, R, I, V, E> Default for InMemoryStore<S, C, R, I, V, E>
+impl<Sc> Clone for InMemoryStore<Sc>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    R: PresenceKey,
-    I: PresenceKey,
-    V: Clone + PartialEq,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        Self {
+            next_sequence: self.next_sequence,
+            next_entry_id: self.next_entry_id,
+            retained_floor_sequence: self.retained_floor_sequence,
+            changes: self.changes.clone(),
+            entries: self.entries.clone(),
+            key_to_id: self.key_to_id.clone(),
+            by_context: self.by_context.clone(),
+            by_subject: self.by_subject.clone(),
+            by_address: self.by_address.clone(),
+            by_expiry: self.by_expiry.clone(),
+            counters: self.counters,
+        }
+    }
+}
+
+impl<Sc> Debug for InMemoryStore<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+    Sc::Extension: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryStore")
+            .field("next_sequence", &self.next_sequence)
+            .field("next_entry_id", &self.next_entry_id)
+            .field("retained_floor_sequence", &self.retained_floor_sequence)
+            .field("changes", &self.changes)
+            .field("entries", &self.entries)
+            .field("key_to_id", &self.key_to_id)
+            .field("by_context", &self.by_context)
+            .field("by_subject", &self.by_subject)
+            .field("by_address", &self.by_address)
+            .field("by_expiry", &self.by_expiry)
+            .field("counters", &self.counters)
+            .finish()
+    }
+}
+
+impl<Sc> Default for InMemoryStore<Sc>
+where
+    Sc: PresenceSchema,
 {
     fn default() -> Self {
         Self {
@@ -398,14 +518,9 @@ where
     }
 }
 
-impl<S, C, R, I, V, E> InMemoryStore<S, C, R, I, V, E>
+impl<Sc> InMemoryStore<Sc>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    R: PresenceKey,
-    I: PresenceKey,
-    V: Clone + PartialEq,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     /// Creates an empty in-memory store.
     #[must_use]
@@ -502,7 +617,7 @@ where
     pub fn change_status_since_scoped(
         &self,
         sequence: u64,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
     ) -> RetainedStatus {
         if sequence < self.retained_floor_sequence {
             return self.retained_status_for(sequence, false);
@@ -519,7 +634,7 @@ where
     #[must_use]
     pub fn visible_change_status_since<P>(&self, sequence: u64, visibility: &P) -> RetainedStatus
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         self.visible_change_status_since_scoped(sequence, &WatchScope::All, visibility)
     }
@@ -530,11 +645,11 @@ where
     pub fn visible_change_status_since_scoped<P>(
         &self,
         sequence: u64,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
         visibility: &P,
     ) -> RetainedStatus
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         if sequence < self.retained_floor_sequence {
             return self.retained_status_for(sequence, false);
@@ -551,7 +666,7 @@ where
     /// retained-gap error when the requested range has been compacted away.
     ///
     /// Change order matches store sequence order.
-    pub fn changes_since(&self, since: u64) -> RetainedChanges<S, C, R, I, V, E> {
+    pub fn changes_since(&self, since: u64) -> RetainedChanges<Sc> {
         self.changes_since_scoped(since, &WatchScope::All)
     }
 
@@ -563,8 +678,8 @@ where
     pub fn changes_since_scoped(
         &self,
         since: u64,
-        scope: &WatchScope<S, C>,
-    ) -> RetainedChanges<S, C, R, I, V, E> {
+        scope: &SchemaWatchScope<Sc>,
+    ) -> RetainedChanges<Sc> {
         self.ensure_retained_since(since)?;
         let start = self.first_change_index_after(since);
 
@@ -592,13 +707,9 @@ where
     ///   no facet changes.
     ///
     /// Change order matches store sequence order.
-    pub fn changes_since_visible<P>(
-        &self,
-        since: u64,
-        visibility: &P,
-    ) -> RetainedChanges<S, C, R, I, V, E>
+    pub fn changes_since_visible<P>(&self, since: u64, visibility: &P) -> RetainedChanges<Sc>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         self.changes_since_visible_scoped(since, &WatchScope::All, visibility)
     }
@@ -612,11 +723,11 @@ where
     pub fn changes_since_visible_scoped<P>(
         &self,
         since: u64,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
         visibility: &P,
-    ) -> RetainedChanges<S, C, R, I, V, E>
+    ) -> RetainedChanges<Sc>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         self.ensure_retained_since(since)?;
         let start = self.first_change_index_after(since);
@@ -656,7 +767,7 @@ where
     ///
     /// Removed entries (`retract` / `expire`) do not retain tombstones: a
     /// delayed publish arriving after removal is treated as a fresh entry.
-    pub fn publish(&mut self, mut update: PresenceUpdate<S, C, R, I, V, E>) -> PublishOutcome {
+    pub fn publish(&mut self, mut update: PresenceUpdate<Sc>) -> PublishOutcome {
         let key = PresenceEntryKey::new(update.address.clone(), update.origin.clone());
         if let Some(&entry_id) = self.key_to_id.get(&key) {
             let (is_stale, semantic_changed, previous_visibility, old_expiry) = {
@@ -770,7 +881,7 @@ where
     /// Returns `Some(sequence)` when an active entry existed and was removed,
     /// or `None` when no entry was stored for `key`. Retraction frees all
     /// per-entry state immediately without retaining a tombstone.
-    pub fn retract(&mut self, key: &PresenceEntryKey<S, C, R, I>) -> Option<u64> {
+    pub fn retract(&mut self, key: &SchemaEntryKey<Sc>) -> Option<u64> {
         let entry_id = *self.key_to_id.get(key)?;
         let removed = self.remove_entry_by_id(entry_id);
         self.next_sequence = self.next_sequence.saturating_add(1);
@@ -778,10 +889,10 @@ where
         self.changes.push_back(RetainedChange {
             change: StoreChange {
                 sequence,
-                kind: StoreChangeKind::Retracted(StoreRetracted {
-                    key: removed.key,
-                    visibility: removed.state.visibility,
-                }),
+                kind: StoreChangeKind::Retracted(StoreRetracted::new(
+                    removed.key,
+                    removed.state.visibility,
+                )),
             },
             visibility_transition: None,
         });
@@ -791,10 +902,7 @@ where
 
     /// Returns a materialized snapshot for one stored entry.
     #[must_use]
-    pub fn snapshot(
-        &self,
-        key: &PresenceEntryKey<S, C, R, I>,
-    ) -> Option<PresenceSnapshot<S, C, R, I, V, E>> {
+    pub fn snapshot(&self, key: &SchemaEntryKey<Sc>) -> Option<PresenceSnapshot<Sc>> {
         let entry_id = self.key_to_id.get(key)?;
         let entry = self.entries.get(entry_id)?;
         Some(self.materialize_snapshot(&entry.key, &entry.state))
@@ -805,11 +913,11 @@ where
     #[must_use]
     pub fn snapshot_visible<P>(
         &self,
-        key: &PresenceEntryKey<S, C, R, I>,
+        key: &SchemaEntryKey<Sc>,
         visibility: &P,
-    ) -> Option<PresenceSnapshot<S, C, R, I, V, E>>
+    ) -> Option<PresenceSnapshot<Sc>>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         let entry_id = self.key_to_id.get(key)?;
         let entry = self.entries.get(entry_id)?;
@@ -827,10 +935,7 @@ where
 
     /// Returns all stored snapshots for an addressed scope across origins.
     #[must_use]
-    pub fn snapshots_for_address(
-        &self,
-        address: &PresenceAddress<S, C, R>,
-    ) -> Vec<PresenceSnapshot<S, C, R, I, V, E>> {
+    pub fn snapshots_for_address(&self, address: &SchemaAddress<Sc>) -> Vec<PresenceSnapshot<Sc>> {
         self.by_address
             .get(address)
             .map_or_else(Vec::new, |ids| self.materialize_ids(ids.iter().copied()))
@@ -841,11 +946,11 @@ where
     #[must_use]
     pub fn snapshots_for_address_visible<P>(
         &self,
-        address: &PresenceAddress<S, C, R>,
+        address: &SchemaAddress<Sc>,
         visibility: &P,
-    ) -> Vec<PresenceSnapshot<S, C, R, I, V, E>>
+    ) -> Vec<PresenceSnapshot<Sc>>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         self.by_address.get(address).map_or_else(Vec::new, |ids| {
             self.materialize_ids_visible(ids.iter().copied(), visibility)
@@ -854,7 +959,7 @@ where
 
     /// Returns all stored snapshots for a context across addresses and origins.
     #[must_use]
-    pub fn snapshots_in_context(&self, context: &C) -> Vec<PresenceSnapshot<S, C, R, I, V, E>> {
+    pub fn snapshots_in_context(&self, context: &Sc::Context) -> Vec<PresenceSnapshot<Sc>> {
         self.by_context
             .get(context)
             .map_or_else(Vec::new, |ids| self.materialize_ids(ids.iter().copied()))
@@ -865,11 +970,11 @@ where
     #[must_use]
     pub fn snapshots_in_context_visible<P>(
         &self,
-        context: &C,
+        context: &Sc::Context,
         visibility: &P,
-    ) -> Vec<PresenceSnapshot<S, C, R, I, V, E>>
+    ) -> Vec<PresenceSnapshot<Sc>>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         self.by_context.get(context).map_or_else(Vec::new, |ids| {
             self.materialize_ids_visible(ids.iter().copied(), visibility)
@@ -879,7 +984,7 @@ where
     /// Returns all stored snapshots for one subject across all contexts,
     /// resources, and origins.
     #[must_use]
-    pub fn snapshots_for_subject(&self, subject: &S) -> Vec<PresenceSnapshot<S, C, R, I, V, E>> {
+    pub fn snapshots_for_subject(&self, subject: &Sc::Subject) -> Vec<PresenceSnapshot<Sc>> {
         self.by_subject
             .get(subject)
             .map_or_else(Vec::new, |ids| self.materialize_ids(ids.iter().copied()))
@@ -890,11 +995,11 @@ where
     #[must_use]
     pub fn snapshots_for_subject_visible<P>(
         &self,
-        subject: &S,
+        subject: &Sc::Subject,
         visibility: &P,
-    ) -> Vec<PresenceSnapshot<S, C, R, I, V, E>>
+    ) -> Vec<PresenceSnapshot<Sc>>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         self.by_subject.get(subject).map_or_else(Vec::new, |ids| {
             self.materialize_ids_visible(ids.iter().copied(), visibility)
@@ -906,9 +1011,9 @@ where
     #[must_use]
     pub fn subject_summary_in_context(
         &self,
-        subject: &S,
-        context: &C,
-    ) -> Option<SubjectPresenceSummary<S, C, R, I, V, E>> {
+        subject: &Sc::Subject,
+        context: &Sc::Context,
+    ) -> Option<SubjectPresenceSummary<Sc>> {
         self.subject_summary_in_context_with_policy(
             subject,
             context,
@@ -921,12 +1026,12 @@ where
     #[must_use]
     pub fn subject_summary_in_context_with_policy<P>(
         &self,
-        subject: &S,
-        context: &C,
+        subject: &Sc::Subject,
+        context: &Sc::Context,
         policy: &P,
-    ) -> Option<SubjectPresenceSummary<S, C, R, I, V, E>>
+    ) -> Option<SubjectPresenceSummary<Sc>>
     where
-        P: SubjectProjectionPolicy<S, C, R, I, V, E>,
+        P: SubjectProjectionPolicy<Sc>,
     {
         let snapshots = self.sequenced_snapshots_for_subject_in_context(subject, context);
 
@@ -941,12 +1046,12 @@ where
     #[must_use]
     pub fn subject_summary_in_context_visible<P>(
         &self,
-        subject: &S,
-        context: &C,
+        subject: &Sc::Subject,
+        context: &Sc::Context,
         visibility: &P,
-    ) -> Option<SubjectPresenceSummary<S, C, R, I, V, E>>
+    ) -> Option<SubjectPresenceSummary<Sc>>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         self.subject_summary_in_context_visible_with_policy(
             subject,
@@ -961,14 +1066,14 @@ where
     #[must_use]
     pub fn subject_summary_in_context_visible_with_policy<VP, PP>(
         &self,
-        subject: &S,
-        context: &C,
+        subject: &Sc::Subject,
+        context: &Sc::Context,
         visibility: &VP,
         policy: &PP,
-    ) -> Option<SubjectPresenceSummary<S, C, R, I, V, E>>
+    ) -> Option<SubjectPresenceSummary<Sc>>
     where
-        VP: VisibilityPolicy<S, C, R, I, V>,
-        PP: SubjectProjectionPolicy<S, C, R, I, V, E>,
+        VP: VisibilityPolicy<Sc>,
+        PP: SubjectProjectionPolicy<Sc>,
     {
         let snapshots =
             self.sequenced_snapshots_for_subject_in_context_visible(subject, context, visibility);
@@ -984,8 +1089,8 @@ where
     #[must_use]
     pub fn subject_summaries_in_context(
         &self,
-        context: &C,
-    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>> {
+        context: &Sc::Context,
+    ) -> Vec<SubjectPresenceSummary<Sc>> {
         self.subject_summaries_in_context_with_policy(context, &DefaultSubjectProjectionPolicy)
     }
 
@@ -994,11 +1099,11 @@ where
     #[must_use]
     pub fn subject_summaries_in_context_with_policy<P>(
         &self,
-        context: &C,
+        context: &Sc::Context,
         policy: &P,
-    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
+    ) -> Vec<SubjectPresenceSummary<Sc>>
     where
-        P: SubjectProjectionPolicy<S, C, R, I, V, E>,
+        P: SubjectProjectionPolicy<Sc>,
     {
         group_snapshots_by_subject(self.sequenced_snapshots_in_context(context))
             .into_iter()
@@ -1011,11 +1116,11 @@ where
     #[must_use]
     pub fn subject_summaries_in_context_visible<P>(
         &self,
-        context: &C,
+        context: &Sc::Context,
         visibility: &P,
-    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
+    ) -> Vec<SubjectPresenceSummary<Sc>>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         self.subject_summaries_in_context_visible_with_policy(
             context,
@@ -1029,13 +1134,13 @@ where
     #[must_use]
     pub fn subject_summaries_in_context_visible_with_policy<VP, PP>(
         &self,
-        context: &C,
+        context: &Sc::Context,
         visibility: &VP,
         policy: &PP,
-    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
+    ) -> Vec<SubjectPresenceSummary<Sc>>
     where
-        VP: VisibilityPolicy<S, C, R, I, V>,
-        PP: SubjectProjectionPolicy<S, C, R, I, V, E>,
+        VP: VisibilityPolicy<Sc>,
+        PP: SubjectProjectionPolicy<Sc>,
     {
         group_snapshots_by_subject(self.sequenced_snapshots_in_context_visible(context, visibility))
             .into_iter()
@@ -1048,8 +1153,8 @@ where
     #[must_use]
     pub fn subject_summaries_for_subject(
         &self,
-        subject: &S,
-    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>> {
+        subject: &Sc::Subject,
+    ) -> Vec<SubjectPresenceSummary<Sc>> {
         self.subject_summaries_for_subject_with_policy(subject, &DefaultSubjectProjectionPolicy)
     }
 
@@ -1058,11 +1163,11 @@ where
     #[must_use]
     pub fn subject_summaries_for_subject_with_policy<P>(
         &self,
-        subject: &S,
+        subject: &Sc::Subject,
         policy: &P,
-    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
+    ) -> Vec<SubjectPresenceSummary<Sc>>
     where
-        P: SubjectProjectionPolicy<S, C, R, I, V, E>,
+        P: SubjectProjectionPolicy<Sc>,
     {
         group_snapshots_by_context(self.sequenced_snapshots_for_subject(subject))
             .into_iter()
@@ -1075,11 +1180,11 @@ where
     #[must_use]
     pub fn subject_summaries_for_subject_visible<P>(
         &self,
-        subject: &S,
+        subject: &Sc::Subject,
         visibility: &P,
-    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
+    ) -> Vec<SubjectPresenceSummary<Sc>>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         self.subject_summaries_for_subject_visible_with_policy(
             subject,
@@ -1093,13 +1198,13 @@ where
     #[must_use]
     pub fn subject_summaries_for_subject_visible_with_policy<VP, PP>(
         &self,
-        subject: &S,
+        subject: &Sc::Subject,
         visibility: &VP,
         policy: &PP,
-    ) -> Vec<SubjectPresenceSummary<S, C, R, I, V, E>>
+    ) -> Vec<SubjectPresenceSummary<Sc>>
     where
-        VP: VisibilityPolicy<S, C, R, I, V>,
-        PP: SubjectProjectionPolicy<S, C, R, I, V, E>,
+        VP: VisibilityPolicy<Sc>,
+        PP: SubjectProjectionPolicy<Sc>,
     {
         group_snapshots_by_context(
             self.sequenced_snapshots_for_subject_visible(subject, visibility),
@@ -1127,10 +1232,10 @@ where
             self.changes.push_back(RetainedChange {
                 change: StoreChange {
                     sequence: self.next_sequence,
-                    kind: StoreChangeKind::Expired(StoreExpired {
-                        key: removed.key,
-                        visibility: removed.state.visibility,
-                    }),
+                    kind: StoreChangeKind::Expired(StoreExpired::new(
+                        removed.key,
+                        removed.state.visibility,
+                    )),
                 },
                 visibility_transition: None,
             });
@@ -1145,7 +1250,11 @@ where
         removed_count
     }
 
-    fn insert_entry(&mut self, key: PresenceEntryKey<S, C, R, I>, state: SnapshotState<V, E>) {
+    fn insert_entry(
+        &mut self,
+        key: SchemaEntryKey<Sc>,
+        state: SnapshotState<Sc::Visibility, Sc::Extension>,
+    ) {
         self.next_entry_id = self.next_entry_id.saturating_add(1);
         let id = self.next_entry_id;
 
@@ -1157,7 +1266,14 @@ where
         insert_bucket(&mut self.by_subject, key.address.subject.clone(), id);
         insert_bucket(&mut self.by_address, key.address.clone(), id);
         self.key_to_id.insert(key.clone(), id);
-        self.entries.insert(id, StoredEntry { key, state });
+        self.entries.insert(
+            id,
+            StoredEntry {
+                key,
+                state,
+                schema: PhantomData,
+            },
+        );
     }
 
     fn update_expiry_index(&mut self, id: u64, old_expiry: Expiry, new_expiry: Expiry) {
@@ -1172,7 +1288,7 @@ where
         }
     }
 
-    fn remove_entry_by_id(&mut self, id: u64) -> StoredEntry<S, C, R, I, V, E> {
+    fn remove_entry_by_id(&mut self, id: u64) -> StoredEntry<Sc> {
         let removed = self
             .entries
             .remove(&id)
@@ -1189,9 +1305,9 @@ where
 
     fn sequenced_snapshots_for_subject_in_context(
         &self,
-        subject: &S,
-        context: &C,
-    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>> {
+        subject: &Sc::Subject,
+        context: &Sc::Context,
+    ) -> Vec<SequencedSnapshot<Sc>> {
         let (Some(subject_ids), Some(context_ids)) =
             (self.by_subject.get(subject), self.by_context.get(context))
         else {
@@ -1209,12 +1325,12 @@ where
 
     fn sequenced_snapshots_for_subject_in_context_visible<P>(
         &self,
-        subject: &S,
-        context: &C,
+        subject: &Sc::Subject,
+        context: &Sc::Context,
         visibility: &P,
-    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>>
+    ) -> Vec<SequencedSnapshot<Sc>>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         let (Some(subject_ids), Some(context_ids)) =
             (self.by_subject.get(subject), self.by_context.get(context))
@@ -1234,10 +1350,7 @@ where
         )
     }
 
-    fn sequenced_snapshots_in_context(
-        &self,
-        context: &C,
-    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>> {
+    fn sequenced_snapshots_in_context(&self, context: &Sc::Context) -> Vec<SequencedSnapshot<Sc>> {
         self.by_context.get(context).map_or_else(Vec::new, |ids| {
             self.materialize_sequenced_ids(ids.iter().copied())
         })
@@ -1245,21 +1358,18 @@ where
 
     fn sequenced_snapshots_in_context_visible<P>(
         &self,
-        context: &C,
+        context: &Sc::Context,
         visibility: &P,
-    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>>
+    ) -> Vec<SequencedSnapshot<Sc>>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         self.by_context.get(context).map_or_else(Vec::new, |ids| {
             self.materialize_sequenced_ids_visible(ids.iter().copied(), visibility)
         })
     }
 
-    fn sequenced_snapshots_for_subject(
-        &self,
-        subject: &S,
-    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>> {
+    fn sequenced_snapshots_for_subject(&self, subject: &Sc::Subject) -> Vec<SequencedSnapshot<Sc>> {
         self.by_subject.get(subject).map_or_else(Vec::new, |ids| {
             self.materialize_sequenced_ids(ids.iter().copied())
         })
@@ -1267,18 +1377,18 @@ where
 
     fn sequenced_snapshots_for_subject_visible<P>(
         &self,
-        subject: &S,
+        subject: &Sc::Subject,
         visibility: &P,
-    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>>
+    ) -> Vec<SequencedSnapshot<Sc>>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         self.by_subject.get(subject).map_or_else(Vec::new, |ids| {
             self.materialize_sequenced_ids_visible(ids.iter().copied(), visibility)
         })
     }
 
-    fn materialize_ids<It>(&self, ids: It) -> Vec<PresenceSnapshot<S, C, R, I, V, E>>
+    fn materialize_ids<It>(&self, ids: It) -> Vec<PresenceSnapshot<Sc>>
     where
         It: IntoIterator<Item = u64>,
     {
@@ -1288,14 +1398,10 @@ where
             .collect()
     }
 
-    fn materialize_ids_visible<It, P>(
-        &self,
-        ids: It,
-        visibility: &P,
-    ) -> Vec<PresenceSnapshot<S, C, R, I, V, E>>
+    fn materialize_ids_visible<It, P>(&self, ids: It, visibility: &P) -> Vec<PresenceSnapshot<Sc>>
     where
         It: IntoIterator<Item = u64>,
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         ids.into_iter()
             .filter_map(|id| self.entries.get(&id))
@@ -1312,7 +1418,7 @@ where
             .collect()
     }
 
-    fn materialize_sequenced_ids<It>(&self, ids: It) -> Vec<SequencedSnapshot<S, C, R, I, V, E>>
+    fn materialize_sequenced_ids<It>(&self, ids: It) -> Vec<SequencedSnapshot<Sc>>
     where
         It: IntoIterator<Item = u64>,
     {
@@ -1329,10 +1435,10 @@ where
         &self,
         ids: It,
         visibility: &P,
-    ) -> Vec<SequencedSnapshot<S, C, R, I, V, E>>
+    ) -> Vec<SequencedSnapshot<Sc>>
     where
         It: IntoIterator<Item = u64>,
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         ids.into_iter()
             .filter_map(|id| self.entries.get(&id))
@@ -1357,9 +1463,9 @@ where
 
     fn materialize_snapshot(
         &self,
-        key: &PresenceEntryKey<S, C, R, I>,
-        state: &SnapshotState<V, E>,
-    ) -> PresenceSnapshot<S, C, R, I, V, E> {
+        key: &SchemaEntryKey<Sc>,
+        state: &SnapshotState<Sc::Visibility, Sc::Extension>,
+    ) -> PresenceSnapshot<Sc> {
         materialize_snapshot(key, state)
     }
 
@@ -1400,30 +1506,27 @@ where
     }
 }
 
-fn materialize_snapshot<S, C, R, I, V, E>(
-    key: &PresenceEntryKey<S, C, R, I>,
-    state: &SnapshotState<V, E>,
-) -> PresenceSnapshot<S, C, R, I, V, E>
+fn materialize_snapshot<Sc>(
+    key: &SchemaEntryKey<Sc>,
+    state: &SnapshotState<Sc::Visibility, Sc::Extension>,
+) -> PresenceSnapshot<Sc>
 where
-    S: Clone,
-    C: Clone,
-    R: Clone,
-    I: Clone,
-    V: Clone,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
-    PresenceSnapshot {
-        address: key.address.clone(),
-        origin: key.origin.clone(),
-        visibility: state.visibility.clone(),
-        observed_at: state.observed_at,
-        expiry: state.expiry,
-        facets: state
+    PresenceSnapshot::new(
+        key.address.clone(),
+        key.origin.clone(),
+        state.visibility.clone(),
+        state.observed_at,
+        state.expiry,
+    )
+    .with_facets(
+        state
             .facets
             .iter()
             .map(|(_, facet)| facet.clone())
             .collect(),
-    }
+    )
 }
 
 fn insert_bucket<K>(index: &mut HashMap<K, BTreeSet<u64>>, key: K, entry_id: u64)
@@ -1457,11 +1560,9 @@ where
     }
 }
 
-fn change_address<S, C, R, I, V, E>(
-    kind: &StoreChangeKind<S, C, R, I, V, E>,
-) -> &PresenceAddress<S, C, R>
+fn change_address<Sc>(kind: &StoreChangeKind<Sc>) -> &SchemaAddress<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     match kind {
         StoreChangeKind::Published(update) => &update.address,
@@ -1472,13 +1573,10 @@ where
     }
 }
 
-fn change_is_visible<S, C, R, I, V, E, P>(
-    entry: &RetainedChange<S, C, R, I, V, E>,
-    visibility: &P,
-) -> bool
+fn change_is_visible<Sc, P>(entry: &RetainedChange<Sc>, visibility: &P) -> bool
 where
-    E: ExtensionFacet,
-    P: VisibilityPolicy<S, C, R, I, V>,
+    Sc: PresenceSchema,
+    P: VisibilityPolicy<Sc>,
 {
     match &entry.change.kind {
         StoreChangeKind::Published(update) => {
@@ -1522,18 +1620,10 @@ where
     }
 }
 
-fn visible_change_for<S, C, R, I, V, E, P>(
-    entry: &RetainedChange<S, C, R, I, V, E>,
-    visibility: &P,
-) -> Option<StoreChange<S, C, R, I, V, E>>
+fn visible_change_for<Sc, P>(entry: &RetainedChange<Sc>, visibility: &P) -> Option<StoreChange<Sc>>
 where
-    S: Clone,
-    C: Clone,
-    R: Clone,
-    I: Clone,
-    V: Clone,
-    E: ExtensionFacet,
-    P: VisibilityPolicy<S, C, R, I, V>,
+    Sc: PresenceSchema,
+    P: VisibilityPolicy<Sc>,
 {
     match &entry.change.kind {
         StoreChangeKind::Published(update) => {
@@ -1555,13 +1645,10 @@ where
                     }),
                     (true, false) => Some(StoreChange {
                         sequence: entry.change.sequence,
-                        kind: StoreChangeKind::Hidden(StoreHidden {
-                            key: PresenceEntryKey::new(
-                                update.address.clone(),
-                                update.origin.clone(),
-                            ),
-                            previous_visibility: transition.previous_visibility.clone(),
-                        }),
+                        kind: StoreChangeKind::Hidden(StoreHidden::new(
+                            PresenceEntryKey::new(update.address.clone(), update.origin.clone()),
+                            transition.previous_visibility.clone(),
+                        )),
                     }),
                     (false, false) => None,
                 }
@@ -1605,14 +1692,22 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::{
-        InMemoryStore, PresenceEntryKey, PublishOutcome, RetainedStatus, StoreChangeKind,
-        StoreExpired, StoreHidden, StoreRetracted, VisibilityContext, WatchScope, WatcherCursor,
-        by_visibility_label,
+        InMemoryStore, PresenceEntryKey, PublishOutcome, RetainedStatus, StoreChange,
+        StoreChangeKind, StoreExpired, StoreHidden, StoreRetracted, SubjectPresenceSummary,
+        VisibilityContext, WatchScope, WatcherCursor, by_visibility_label,
     };
     use ruthere_core::{
         Activity, Availability, Expiry, ExtensionFacet, PresenceAddress, PresenceFacet,
-        PresenceUpdate, Timestamp, Visibility,
+        PresenceSchema, PresenceUpdate, Schema, Timestamp, Visibility,
     };
+
+    type LabelSchema = Schema<u64, u64, u64, u64, &'static str>;
+    type UnitSchema = Schema<u64, u64, u64, u64, ()>;
+    type UnitDemoSchema = Schema<u64, u64, u64, u64, (), DemoFacet>;
+    type LabelDemoSchema = Schema<u64, u64, u64, u64, &'static str, DemoFacet>;
+    type StrLabelSchema =
+        Schema<&'static str, &'static str, &'static str, &'static str, &'static str>;
+    type StrUnitSchema = Schema<&'static str, &'static str, &'static str, &'static str, ()>;
 
     #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     enum DemoFacet {
@@ -1636,7 +1731,7 @@ mod tests {
 
     #[test]
     fn publish_materializes_and_clears_facets() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let address = PresenceAddress::new(7_u64, 9_u64, Some(3_u64));
 
         let outcome = store.publish(
@@ -1683,7 +1778,7 @@ mod tests {
 
     #[test]
     fn snapshots_for_address_return_all_origins() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
         let address = PresenceAddress::new(1_u64, 2_u64, None::<u64>);
 
         for origin in [10_u64, 11_u64] {
@@ -1711,7 +1806,7 @@ mod tests {
 
     #[test]
     fn snapshots_in_context_filter_to_one_context() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
 
         store.publish(
             PresenceUpdate::new(
@@ -1744,7 +1839,7 @@ mod tests {
 
     #[test]
     fn expire_prunes_whole_entries() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, (), DemoFacet>::new();
+        let mut store = InMemoryStore::<UnitDemoSchema>::new();
 
         store.publish(
             PresenceUpdate::new(
@@ -1788,7 +1883,7 @@ mod tests {
 
     #[test]
     fn subject_projection_prefers_active_resource_and_keeps_detail() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let browser = PresenceAddress::new(1_u64, 42_u64, Some(10_u64));
         let mobile = PresenceAddress::new(1_u64, 42_u64, Some(11_u64));
 
@@ -1834,7 +1929,7 @@ mod tests {
 
     #[test]
     fn subject_summaries_group_by_subject() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
 
         store.publish(
             PresenceUpdate::new(
@@ -1883,7 +1978,7 @@ mod tests {
 
     #[test]
     fn changes_since_returns_published_updates_in_sequence_order() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
 
         store.publish(
             PresenceUpdate::new(
@@ -1927,7 +2022,7 @@ mod tests {
 
     #[test]
     fn expire_emits_expired_changes() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
         let expired_key = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
 
         store.publish(
@@ -1962,13 +2057,14 @@ mod tests {
             StoreChangeKind::Expired(StoreExpired {
                 key: PresenceEntryKey { address, origin },
                 visibility: Visibility::Public,
+                ..
             }) if address == &expired_key && *origin == 100_u64
         ));
     }
 
     #[test]
     fn snapshot_visible_filters_hidden_entries() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let hidden =
             PresenceEntryKey::new(PresenceAddress::new(1_u64, 9_u64, Some(10_u64)), 100_u64);
         let visible =
@@ -2010,7 +2106,7 @@ mod tests {
 
     #[test]
     fn subject_summaries_visible_omit_hidden_subjects() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(visibility, Visibility::Public)
         });
@@ -2057,7 +2153,7 @@ mod tests {
 
     #[test]
     fn changes_since_visible_filters_published_and_expired_changes() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(visibility, Visibility::Public)
         });
@@ -2138,7 +2234,7 @@ mod tests {
 
     #[test]
     fn watcher_cursor_polls_changes_once() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let address = PresenceAddress::new(7_u64, 9_u64, Some(3_u64));
 
         store.publish(
@@ -2177,7 +2273,7 @@ mod tests {
 
     #[test]
     fn watcher_cursor_polls_visible_changes_once() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let member_visibility = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(
                 visibility,
@@ -2245,7 +2341,7 @@ mod tests {
 
     #[test]
     fn compaction_surfaces_gap_and_requires_baseline_rebuild() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
         let activities = [Activity::Observing, Activity::Navigating, Activity::Editing];
 
         for (index, activity) in activities.into_iter().enumerate() {
@@ -2293,7 +2389,7 @@ mod tests {
 
     #[test]
     fn liveness_only_heartbeat_refreshes_without_appending_change() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str, DemoFacet>::new();
+        let mut store = InMemoryStore::<LabelDemoSchema>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
 
@@ -2357,7 +2453,7 @@ mod tests {
 
     #[test]
     fn composed_noop_facet_changes_coalesce_as_refreshed() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
 
@@ -2505,7 +2601,7 @@ mod tests {
             }
         }
 
-        let mut store = InMemoryStore::<u64, u64, u64, u64, (), MultiFacet>::new();
+        let mut store = InMemoryStore::<Schema<u64, u64, u64, u64, (), MultiFacet>>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
 
@@ -2547,7 +2643,7 @@ mod tests {
 
     #[test]
     fn delayed_publish_after_retract_is_recorded_without_tombstones() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
 
@@ -2592,7 +2688,7 @@ mod tests {
 
     #[test]
     fn delayed_clear_older_than_newer_heartbeat_is_ignored_stale() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
 
@@ -2672,7 +2768,7 @@ mod tests {
             }
         }
 
-        let mut store = InMemoryStore::<u64, u64, u64, u64, (), PanicFacet>::new();
+        let mut store = InMemoryStore::<Schema<u64, u64, u64, u64, (), PanicFacet>>::new();
         let addr_new = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let addr_existing = PresenceAddress::new(2_u64, 9_u64, Some(11_u64));
         let key_existing = PresenceEntryKey::new(addr_existing.clone(), 100_u64);
@@ -2760,7 +2856,7 @@ mod tests {
 
     #[test]
     fn stale_observation_is_ignored_without_rewinding_state() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
 
@@ -2811,7 +2907,7 @@ mod tests {
 
     #[test]
     fn retract_removes_entry_and_emits_visible_retracted_change() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
         let member_view = by_visibility_label(|visibility: &Visibility<&'static str>| {
@@ -2856,13 +2952,14 @@ mod tests {
             StoreChangeKind::Retracted(StoreRetracted {
                 key: retracted_key,
                 visibility: Visibility::Restricted("members"),
+                ..
             }) if retracted_key == &key
         ));
     }
 
     #[test]
     fn visibility_policy_can_enforce_origin_scoped_private_entries() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
 
@@ -2877,18 +2974,16 @@ mod tests {
             .set_activity(Activity::Acting),
         );
 
-        let same_origin_policy =
-            |ctx: &VisibilityContext<'_, u64, u64, u64, u64, &'static str>| match ctx.visibility {
-                Visibility::Public => true,
-                Visibility::Private => *ctx.origin == 100_u64,
-                Visibility::Restricted(..) => false,
-            };
-        let other_origin_policy =
-            |ctx: &VisibilityContext<'_, u64, u64, u64, u64, &'static str>| match ctx.visibility {
-                Visibility::Public => true,
-                Visibility::Private => *ctx.origin == 200_u64,
-                Visibility::Restricted(..) => false,
-            };
+        let same_origin_policy = |ctx: &VisibilityContext<'_, LabelSchema>| match ctx.visibility {
+            Visibility::Public => true,
+            Visibility::Private => *ctx.origin == 100_u64,
+            Visibility::Restricted(..) => false,
+        };
+        let other_origin_policy = |ctx: &VisibilityContext<'_, LabelSchema>| match ctx.visibility {
+            Visibility::Public => true,
+            Visibility::Private => *ctx.origin == 200_u64,
+            Visibility::Restricted(..) => false,
+        };
 
         assert!(store.snapshot_visible(&key, &same_origin_policy).is_some());
         assert!(store.snapshot_visible(&key, &other_origin_policy).is_none());
@@ -2910,7 +3005,7 @@ mod tests {
 
     #[test]
     fn visibility_narrowing_emits_redacted_hidden_change() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
         let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
@@ -2966,6 +3061,7 @@ mod tests {
             StoreChangeKind::Hidden(StoreHidden {
                 key: hidden_key,
                 previous_visibility: Visibility::Public,
+                ..
             }) if hidden_key == &key
         ));
 
@@ -2983,13 +3079,13 @@ mod tests {
 
     #[test]
     fn visibility_reentry_emits_complete_materialized_snapshot() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str, DemoFacet>::new();
+        let mut store = InMemoryStore::<LabelDemoSchema>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
         let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(visibility, Visibility::Public)
         });
-        let owner_view = |ctx: &VisibilityContext<'_, u64, u64, u64, u64, &'static str>| {
+        let owner_view = |ctx: &VisibilityContext<'_, LabelDemoSchema>| {
             matches!(ctx.visibility, Visibility::Public) || *ctx.origin == 100_u64
         };
 
@@ -3030,6 +3126,7 @@ mod tests {
             StoreChangeKind::Hidden(StoreHidden {
                 key: hidden_key,
                 previous_visibility: Visibility::Public,
+                ..
             }) if hidden_key == &key
         ));
 
@@ -3146,16 +3243,18 @@ mod tests {
             }
         }
 
-        let mut store = InMemoryStore::<u64, u64, u64, OriginWithMeta, ()>::new();
+        type OriginMetaSchema = Schema<u64, u64, u64, OriginWithMeta, ()>;
+
+        let mut store = InMemoryStore::<OriginMetaSchema>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let origin_team_a = OriginWithMeta { id: 1, team: "A" };
         let origin_team_b = OriginWithMeta { id: 1, team: "B" };
         let lookup_team_b = PresenceEntryKey::new(address.clone(), origin_team_b.clone());
 
-        let team_a_policy = |ctx: &VisibilityContext<'_, u64, u64, u64, OriginWithMeta, ()>| {
+        let team_a_policy = |ctx: &VisibilityContext<'_, OriginMetaSchema>| {
             matches!(ctx.visibility, Visibility::Public) && ctx.origin.team == "A"
         };
-        let team_b_policy = |ctx: &VisibilityContext<'_, u64, u64, u64, OriginWithMeta, ()>| {
+        let team_b_policy = |ctx: &VisibilityContext<'_, OriginMetaSchema>| {
             matches!(ctx.visibility, Visibility::Public) && ctx.origin.team == "B"
         };
 
@@ -3247,7 +3346,7 @@ mod tests {
 
         impl Eq for RoomLabel {}
 
-        let mut store = InMemoryStore::<u64, u64, u64, u64, RoomLabel>::new();
+        let mut store = InMemoryStore::<Schema<u64, u64, u64, u64, RoomLabel>>::new();
         let address = PresenceAddress::new(1_u64, 9_u64, Some(10_u64));
         let key = PresenceEntryKey::new(address.clone(), 100_u64);
 
@@ -3386,7 +3485,7 @@ mod tests {
 
     #[test]
     fn poll_visible_advances_past_invisible_changes_to_avoid_spurious_gap() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, &'static str>::new();
+        let mut store = InMemoryStore::<LabelSchema>::new();
         let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(visibility, Visibility::Public)
         });
@@ -3473,36 +3572,16 @@ mod tests {
             }
         }
 
+        type AgentSchema =
+            Schema<&'static str, &'static str, &'static str, &'static str, (), AgentFacet>;
+
         struct SupervisorAndAttentionPolicy;
 
-        impl
-            SubjectProjectionPolicy<
-                &'static str,
-                &'static str,
-                &'static str,
-                &'static str,
-                (),
-                AgentFacet,
-            > for SupervisorAndAttentionPolicy
-        {
+        impl SubjectProjectionPolicy<AgentSchema> for SupervisorAndAttentionPolicy {
             fn compare_dominance(
                 &self,
-                left: &PresenceSnapshot<
-                    &'static str,
-                    &'static str,
-                    &'static str,
-                    &'static str,
-                    (),
-                    AgentFacet,
-                >,
-                right: &PresenceSnapshot<
-                    &'static str,
-                    &'static str,
-                    &'static str,
-                    &'static str,
-                    (),
-                    AgentFacet,
-                >,
+                left: &PresenceSnapshot<AgentSchema>,
+                right: &PresenceSnapshot<AgentSchema>,
             ) -> Ordering {
                 let left_needs_approval = left
                     .extension_facets()
@@ -3521,14 +3600,7 @@ mod tests {
             }
         }
 
-        let mut store = InMemoryStore::<
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-            (),
-            AgentFacet,
-        >::new();
+        let mut store = InMemoryStore::<AgentSchema>::new();
 
         // Agent self-reports Editing on worktree-a.
         store.publish(
@@ -3574,7 +3646,7 @@ mod tests {
 
     #[test]
     fn default_projection_ranks_availability_ahead_of_recency_when_activity_ties() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
         let desktop = PresenceAddress::new(1_u64, 42_u64, Some(10_u64));
         let phone = PresenceAddress::new(1_u64, 42_u64, Some(11_u64));
 
@@ -3633,7 +3705,7 @@ mod tests {
 
     #[test]
     fn heartbeat_does_not_flip_default_headline_on_tied_ranks() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
         let resource_a = PresenceAddress::new(1_u64, 42_u64, Some(10_u64));
         let resource_b = PresenceAddress::new(1_u64, 42_u64, Some(11_u64));
 
@@ -3727,13 +3799,7 @@ mod tests {
 
     #[test]
     fn cross_context_subject_queries_return_all_contexts_for_one_subject() {
-        let mut store = InMemoryStore::<
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-        >::new();
+        let mut store = InMemoryStore::<StrLabelSchema>::new();
         let team_view = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(
                 visibility,
@@ -3819,7 +3885,7 @@ mod tests {
 
     #[test]
     fn expiry_index_tracks_next_expiry_and_expires_deterministically() {
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
         assert_eq!(store.next_expiry(), None);
 
         let addr_a = PresenceAddress::new(1_u64, 10_u64, Some(1_u64));
@@ -3903,13 +3969,7 @@ mod tests {
 
     #[test]
     fn scoped_watcher_filters_by_context_and_subject_and_advances_cursor() {
-        let mut store = InMemoryStore::<
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-        >::new();
+        let mut store = InMemoryStore::<StrLabelSchema>::new();
         let public_only = by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(visibility, Visibility::Public)
         });
@@ -3991,8 +4051,7 @@ mod tests {
 
     #[test]
     fn summary_ordering_is_deterministic_in_first_encounter_order() {
-        let mut store =
-            InMemoryStore::<&'static str, &'static str, &'static str, &'static str, ()>::new();
+        let mut store = InMemoryStore::<StrUnitSchema>::new();
 
         // Publish subjects in a specific non-alphabetical order within one context,
         // and contexts in a specific non-alphabetical order for one subject.
@@ -4037,7 +4096,7 @@ mod tests {
     fn stats_track_live_gauges_and_lifecycle_counters() {
         use super::StoreStats;
 
-        let mut store = InMemoryStore::<u64, u64, u64, u64, ()>::new();
+        let mut store = InMemoryStore::<UnitSchema>::new();
         assert_eq!(store.stats(), StoreStats::default());
 
         let addr_a = PresenceAddress::new(1_u64, 10_u64, Some(1_u64));
@@ -4121,5 +4180,33 @@ mod tests {
                 compacted_changes: 2,
             }
         );
+    }
+
+    #[test]
+    fn bare_marker_schema_preserves_store_traits() {
+        use core::fmt::Debug;
+
+        struct BareSchema;
+
+        impl PresenceSchema for BareSchema {
+            type Subject = u64;
+            type Context = u64;
+            type Resource = u64;
+            type Origin = u64;
+            type Visibility = &'static str;
+            type Extension = DemoFacet;
+        }
+
+        fn assert_store_traits<T: Clone + Debug + Default + Send + Sync>() {}
+        fn assert_value_traits<T: Clone + Debug + Eq + PartialEq + Send + Sync>() {}
+
+        assert_store_traits::<InMemoryStore<BareSchema>>();
+        assert_value_traits::<StoreChange<BareSchema>>();
+        assert_value_traits::<StoreChangeKind<BareSchema>>();
+        assert_value_traits::<StoreExpired<BareSchema>>();
+        assert_value_traits::<StoreRetracted<BareSchema>>();
+        assert_value_traits::<StoreHidden<BareSchema>>();
+        assert_value_traits::<SubjectPresenceSummary<BareSchema>>();
+        assert_value_traits::<VisibilityContext<'_, BareSchema>>();
     }
 }
