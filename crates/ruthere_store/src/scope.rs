@@ -1,7 +1,11 @@
 // Copyright 2026 the ruthere Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use ruthere_core::PresenceAddress;
+use ruthere_core::{PresenceAddress, PresenceSchema};
+
+/// Convenience alias for the [`WatchScope`] of a [`PresenceSchema`].
+pub type SchemaWatchScope<Sc> =
+    WatchScope<<Sc as PresenceSchema>::Subject, <Sc as PresenceSchema>::Context>;
 
 /// Scope filter limiting retained-log polling to a subset of subjects or
 /// contexts.

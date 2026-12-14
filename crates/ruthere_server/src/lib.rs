@@ -16,40 +16,54 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::fmt::{self, Debug};
 
-use ruthere_core::{ExtensionFacet, Never, PresenceKey, PresenceUpdate, Timestamp};
+use ruthere_core::{PresenceSchema, PresenceUpdate, Timestamp};
 use ruthere_store::InMemoryStore;
 pub use ruthere_store::{
     LabelVisibilityPolicy, PresenceEntryKey, PublishOutcome, RetainedChanges, RetainedGap,
-    RetainedResult, RetainedStatus, StoreChange, StoreChangeKind, StoreExpired, StoreHidden,
-    StoreRetracted, StoreStats, VisibilityContext, VisibilityPolicy, WatchScope, WatcherCursor,
-    by_visibility_label,
+    RetainedResult, RetainedStatus, SchemaEntryKey, SchemaWatchScope, StoreChange, StoreChangeKind,
+    StoreExpired, StoreHidden, StoreRetracted, StoreStats, VisibilityContext, VisibilityPolicy,
+    WatchScope, WatcherCursor, by_visibility_label,
 };
 mod traits;
 pub use traits::{PresenceIngress, PresenceWatch};
 
 /// A small process-local server over an internal in-memory store.
-#[derive(Clone, Debug)]
-pub struct PresenceServer<S, C, R, I, V, E = Never>
+pub struct PresenceServer<Sc>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    R: PresenceKey,
-    I: PresenceKey,
-    V: Clone + PartialEq,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
-    store: InMemoryStore<S, C, R, I, V, E>,
+    store: InMemoryStore<Sc>,
 }
 
-impl<S, C, R, I, V, E> Default for PresenceServer<S, C, R, I, V, E>
+impl<Sc> Clone for PresenceServer<Sc>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    R: PresenceKey,
-    I: PresenceKey,
-    V: Clone + PartialEq,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+        }
+    }
+}
+
+impl<Sc> Debug for PresenceServer<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+    Sc::Extension: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PresenceServer")
+            .field("store", &self.store)
+            .finish()
+    }
+}
+
+impl<Sc> Default for PresenceServer<Sc>
+where
+    Sc: PresenceSchema,
 {
     fn default() -> Self {
         Self {
@@ -58,14 +72,9 @@ where
     }
 }
 
-impl<S, C, R, I, V, E> PresenceServer<S, C, R, I, V, E>
+impl<Sc> PresenceServer<Sc>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    R: PresenceKey,
-    I: PresenceKey,
-    V: Clone + PartialEq,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     /// Creates an empty process-local server.
     #[must_use]
@@ -114,18 +123,18 @@ where
 
     /// Returns a read-only view of the underlying store.
     #[must_use]
-    pub const fn store(&self) -> &InMemoryStore<S, C, R, I, V, E> {
+    pub const fn store(&self) -> &InMemoryStore<Sc> {
         &self.store
     }
 
     /// Consumes the server and returns the underlying store.
     #[must_use]
-    pub fn into_store(self) -> InMemoryStore<S, C, R, I, V, E> {
+    pub fn into_store(self) -> InMemoryStore<Sc> {
         self.store
     }
 
     /// Receives one presence update and returns its [`PublishOutcome`].
-    pub fn receive(&mut self, update: PresenceUpdate<S, C, R, I, V, E>) -> PublishOutcome {
+    pub fn receive(&mut self, update: PresenceUpdate<Sc>) -> PublishOutcome {
         self.store.publish(update)
     }
 
@@ -133,7 +142,7 @@ where
     #[must_use]
     pub fn receive_all<It>(&mut self, updates: It) -> Vec<PublishOutcome>
     where
-        It: IntoIterator<Item = PresenceUpdate<S, C, R, I, V, E>>,
+        It: IntoIterator<Item = PresenceUpdate<Sc>>,
     {
         updates
             .into_iter()
@@ -143,7 +152,7 @@ where
 
     /// Explicitly removes a stored entry before expiry, returning the assigned
     /// sequence when an active entry existed.
-    pub fn retract(&mut self, key: &PresenceEntryKey<S, C, R, I>) -> Option<u64> {
+    pub fn retract(&mut self, key: &SchemaEntryKey<Sc>) -> Option<u64> {
         self.store.retract(key)
     }
 
@@ -181,14 +190,14 @@ where
     #[must_use]
     pub fn pending_status_visible<P>(&self, cursor: WatcherCursor, visibility: &P) -> RetainedStatus
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         cursor.status_visible(&self.store, visibility)
     }
 
     /// Drains retained changes beyond the cursor and advances it, or returns a
     /// retained-gap error.
-    pub fn poll(&self, cursor: &mut WatcherCursor) -> RetainedChanges<S, C, R, I, V, E> {
+    pub fn poll(&self, cursor: &mut WatcherCursor) -> RetainedChanges<Sc> {
         cursor.poll(&self.store)
     }
 
@@ -198,13 +207,9 @@ where
     /// A cursor tracks one logical visibility view; widening visibility
     /// permissions requires rebuilding baseline state before continuing
     /// incremental polling.
-    pub fn poll_visible<P>(
-        &self,
-        cursor: &mut WatcherCursor,
-        visibility: &P,
-    ) -> RetainedChanges<S, C, R, I, V, E>
+    pub fn poll_visible<P>(&self, cursor: &mut WatcherCursor, visibility: &P) -> RetainedChanges<Sc>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         cursor.poll_visible(&self.store, visibility)
     }
@@ -215,7 +220,7 @@ where
     pub fn pending_status_scoped(
         &self,
         cursor: WatcherCursor,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
     ) -> RetainedStatus {
         cursor.status_scoped(&self.store, scope)
     }
@@ -226,11 +231,11 @@ where
     pub fn pending_status_visible_scoped<P>(
         &self,
         cursor: WatcherCursor,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
         visibility: &P,
     ) -> RetainedStatus
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         cursor.status_visible_scoped(&self.store, scope, visibility)
     }
@@ -244,8 +249,8 @@ where
     pub fn poll_scoped(
         &self,
         cursor: &mut WatcherCursor,
-        scope: &WatchScope<S, C>,
-    ) -> RetainedChanges<S, C, R, I, V, E> {
+        scope: &SchemaWatchScope<Sc>,
+    ) -> RetainedChanges<Sc> {
         cursor.poll_scoped(&self.store, scope)
     }
 
@@ -259,30 +264,25 @@ where
     pub fn poll_visible_scoped<P>(
         &self,
         cursor: &mut WatcherCursor,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
         visibility: &P,
-    ) -> RetainedChanges<S, C, R, I, V, E>
+    ) -> RetainedChanges<Sc>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         cursor.poll_visible_scoped(&self.store, scope, visibility)
     }
 }
 
-impl<S, C, R, I, V, E> PresenceIngress<S, C, R, I, V, E> for PresenceServer<S, C, R, I, V, E>
+impl<Sc> PresenceIngress<Sc> for PresenceServer<Sc>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    R: PresenceKey,
-    I: PresenceKey,
-    V: Clone + PartialEq,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
-    fn receive(&mut self, update: PresenceUpdate<S, C, R, I, V, E>) -> PublishOutcome {
+    fn receive(&mut self, update: PresenceUpdate<Sc>) -> PublishOutcome {
         Self::receive(self, update)
     }
 
-    fn retract(&mut self, key: &PresenceEntryKey<S, C, R, I>) -> Option<u64> {
+    fn retract(&mut self, key: &SchemaEntryKey<Sc>) -> Option<u64> {
         Self::retract(self, key)
     }
 
@@ -295,14 +295,9 @@ where
     }
 }
 
-impl<S, C, R, I, V, E> PresenceWatch<S, C, R, I, V, E> for PresenceServer<S, C, R, I, V, E>
+impl<Sc> PresenceWatch<Sc> for PresenceServer<Sc>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    R: PresenceKey,
-    I: PresenceKey,
-    V: Clone + PartialEq,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     fn watcher_cursor(&self) -> WatcherCursor {
         Self::watcher_cursor(self)
@@ -318,22 +313,18 @@ where
 
     fn pending_status_visible<P>(&self, cursor: WatcherCursor, visibility: &P) -> RetainedStatus
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         Self::pending_status_visible(self, cursor, visibility)
     }
 
-    fn poll(&self, cursor: &mut WatcherCursor) -> RetainedChanges<S, C, R, I, V, E> {
+    fn poll(&self, cursor: &mut WatcherCursor) -> RetainedChanges<Sc> {
         Self::poll(self, cursor)
     }
 
-    fn poll_visible<P>(
-        &self,
-        cursor: &mut WatcherCursor,
-        visibility: &P,
-    ) -> RetainedChanges<S, C, R, I, V, E>
+    fn poll_visible<P>(&self, cursor: &mut WatcherCursor, visibility: &P) -> RetainedChanges<Sc>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         Self::poll_visible(self, cursor, visibility)
     }
@@ -341,7 +332,7 @@ where
     fn pending_status_scoped(
         &self,
         cursor: WatcherCursor,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
     ) -> RetainedStatus {
         Self::pending_status_scoped(self, cursor, scope)
     }
@@ -349,11 +340,11 @@ where
     fn pending_status_visible_scoped<P>(
         &self,
         cursor: WatcherCursor,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
         visibility: &P,
     ) -> RetainedStatus
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         Self::pending_status_visible_scoped(self, cursor, scope, visibility)
     }
@@ -361,19 +352,19 @@ where
     fn poll_scoped(
         &self,
         cursor: &mut WatcherCursor,
-        scope: &WatchScope<S, C>,
-    ) -> RetainedChanges<S, C, R, I, V, E> {
+        scope: &SchemaWatchScope<Sc>,
+    ) -> RetainedChanges<Sc> {
         Self::poll_scoped(self, cursor, scope)
     }
 
     fn poll_visible_scoped<P>(
         &self,
         cursor: &mut WatcherCursor,
-        scope: &WatchScope<S, C>,
+        scope: &SchemaWatchScope<Sc>,
         visibility: &P,
-    ) -> RetainedChanges<S, C, R, I, V, E>
+    ) -> RetainedChanges<Sc>
     where
-        P: VisibilityPolicy<S, C, R, I, V>,
+        P: VisibilityPolicy<Sc>,
     {
         Self::poll_visible_scoped(self, cursor, scope, visibility)
     }
@@ -386,15 +377,19 @@ mod tests {
         RetainedStatus, StoreChangeKind, StoreRetracted,
     };
     use ruthere_core::{
-        Activity, Availability, Expiry, PresenceAddress, PresenceUpdate, Timestamp, Visibility,
+        Activity, Availability, Expiry, PresenceAddress, PresenceUpdate, Schema, Timestamp,
+        Visibility,
     };
+
+    type LabelSchema = Schema<u64, u64, u64, u64, &'static str>;
+    type UnitSchema = Schema<u64, u64, u64, u64, ()>;
 
     fn receive_through_ingress<S>(
         server: &mut S,
-        update: PresenceUpdate<u64, u64, u64, u64, &'static str>,
+        update: PresenceUpdate<LabelSchema>,
     ) -> PublishOutcome
     where
-        S: PresenceIngress<u64, u64, u64, u64, &'static str>,
+        S: PresenceIngress<LabelSchema>,
     {
         server.receive(update)
     }
@@ -404,7 +399,7 @@ mod tests {
         key: &PresenceEntryKey<u64, u64, u64, u64>,
     ) -> Option<u64>
     where
-        S: PresenceIngress<u64, u64, u64, u64, &'static str>,
+        S: PresenceIngress<LabelSchema>,
     {
         server.retract(key)
     }
@@ -413,17 +408,17 @@ mod tests {
         server: &S,
         cursor: &mut super::WatcherCursor,
         visibility: &P,
-    ) -> super::RetainedChanges<u64, u64, u64, u64, &'static str>
+    ) -> super::RetainedChanges<LabelSchema>
     where
-        S: PresenceWatch<u64, u64, u64, u64, &'static str>,
-        P: super::VisibilityPolicy<u64, u64, u64, u64, &'static str>,
+        S: PresenceWatch<LabelSchema>,
+        P: super::VisibilityPolicy<LabelSchema>,
     {
         server.poll_visible(cursor, visibility)
     }
 
     #[test]
     fn server_receives_updates_and_expires_entries() {
-        let mut server = PresenceServer::<u64, u64, u64, u64, &'static str>::new();
+        let mut server = PresenceServer::<LabelSchema>::new();
 
         let outcome = receive_through_ingress(
             &mut server,
@@ -450,7 +445,7 @@ mod tests {
 
     #[test]
     fn server_polls_visible_changes_through_watchers() {
-        let mut server = PresenceServer::<u64, u64, u64, u64, &'static str>::new();
+        let mut server = PresenceServer::<LabelSchema>::new();
         let member_view = super::by_visibility_label(|visibility: &Visibility<&'static str>| {
             matches!(
                 visibility,
@@ -485,23 +480,15 @@ mod tests {
         );
 
         let mut member_cursor =
-            <PresenceServer<u64, u64, u64, u64, &'static str> as PresenceWatch<
-                u64,
-                u64,
-                u64,
-                u64,
-                &'static str,
-            >>::watcher_cursor(&server);
+            <PresenceServer<LabelSchema> as PresenceWatch<LabelSchema>>::watcher_cursor(&server);
         let mut public_cursor = server.watcher_cursor();
 
         assert!(matches!(
-            <PresenceServer<u64, u64, u64, u64, &'static str> as PresenceWatch<
-                u64,
-                u64,
-                u64,
-                u64,
-                &'static str,
-            >>::pending_status_visible(&server, member_cursor, &member_view),
+            <PresenceServer<LabelSchema> as PresenceWatch<LabelSchema>>::pending_status_visible(
+                &server,
+                member_cursor,
+                &member_view
+            ),
             RetainedStatus::Pending
         ));
         assert!(matches!(
@@ -531,7 +518,7 @@ mod tests {
 
     #[test]
     fn watcher_cursor_from_current_starts_at_tail() {
-        let mut server = PresenceServer::<u64, u64, u64, u64, ()>::new();
+        let mut server = PresenceServer::<UnitSchema>::new();
 
         server.receive(
             PresenceUpdate::new(
@@ -555,7 +542,7 @@ mod tests {
 
     #[test]
     fn server_retracts_entries_through_ingress() {
-        let mut server = PresenceServer::<u64, u64, u64, u64, &'static str>::new();
+        let mut server = PresenceServer::<LabelSchema>::new();
         let address = PresenceAddress::new(7, 9, Some(3));
         let key = PresenceEntryKey::new(address.clone(), 11);
 
@@ -586,13 +573,14 @@ mod tests {
             StoreChangeKind::Retracted(StoreRetracted {
                 key: retracted_key,
                 visibility: Visibility::Restricted("members"),
+                ..
             }) if retracted_key == &key
         ));
     }
 
     #[test]
     fn watcher_cursor_starts_at_retained_floor() {
-        let mut server = PresenceServer::<u64, u64, u64, u64, ()>::new();
+        let mut server = PresenceServer::<UnitSchema>::new();
         let activities = [Activity::Observing, Activity::Navigating, Activity::Editing];
 
         for (index, activity) in activities.into_iter().enumerate() {
@@ -623,7 +611,7 @@ mod tests {
 
     #[test]
     fn server_surfaces_gap_after_compaction() {
-        let mut server = PresenceServer::<u64, u64, u64, u64, ()>::new();
+        let mut server = PresenceServer::<UnitSchema>::new();
         let activities = [Activity::Observing, Activity::Navigating, Activity::Editing];
 
         for (index, activity) in activities.into_iter().enumerate() {
@@ -668,7 +656,7 @@ mod tests {
 
     #[test]
     fn server_exposes_next_expiry_and_scoped_polling() {
-        let mut server = PresenceServer::<u64, u64, u64, u64, &'static str>::new();
+        let mut server = PresenceServer::<LabelSchema>::new();
         assert_eq!(server.next_expiry(), None);
 
         server.receive(

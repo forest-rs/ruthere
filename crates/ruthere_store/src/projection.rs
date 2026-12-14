@@ -3,17 +3,16 @@
 
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::fmt::{self, Debug};
 
 use hashbrown::HashMap;
-use ruthere_core::{
-    Activity, Availability, ExtensionFacet, Never, PresenceKey, PresenceSnapshot, Timestamp,
-};
+use ruthere_core::{Activity, Availability, PresenceSchema, PresenceSnapshot, Timestamp};
 
 /// Policy used to project raw resource snapshots into a subject-level summary.
 ///
 /// Policies receive full [`PresenceSnapshot`] values so callers can weigh
-/// built-in facets, application-defined [`ExtensionFacet`] values, asserting
-/// origins, resource identities, and recency together.
+/// built-in facets, application-defined [`ruthere_core::ExtensionFacet`]
+/// values, asserting origins, resource identities, and recency together.
 ///
 /// When a comparator returns [`Ordering::Equal`], [`crate::InMemoryStore`]
 /// breaks ties deterministically by each entry's last recorded semantic
@@ -23,9 +22,9 @@ use ruthere_core::{
 /// whose policies rely on that tie-breaker. Callers that need independent
 /// client-side reconstruction from plain snapshots alone should supply a custom
 /// policy defining a total order over [`PresenceSnapshot`] fields.
-pub trait SubjectProjectionPolicy<S, C, R, I, V, E = Never>
+pub trait SubjectProjectionPolicy<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     /// Compares two snapshots for headline dominance within one subject and
     /// context.
@@ -35,8 +34,8 @@ where
     #[must_use]
     fn compare_dominance(
         &self,
-        left: &PresenceSnapshot<S, C, R, I, V, E>,
-        right: &PresenceSnapshot<S, C, R, I, V, E>,
+        left: &PresenceSnapshot<Sc>,
+        right: &PresenceSnapshot<Sc>,
     ) -> Ordering;
 
     /// Compares two snapshots when picking a fallback [`Availability`] if the
@@ -46,8 +45,8 @@ where
     #[must_use]
     fn compare_availability(
         &self,
-        left: &PresenceSnapshot<S, C, R, I, V, E>,
-        right: &PresenceSnapshot<S, C, R, I, V, E>,
+        left: &PresenceSnapshot<Sc>,
+        right: &PresenceSnapshot<Sc>,
     ) -> Ordering {
         self.compare_dominance(left, right)
     }
@@ -59,8 +58,8 @@ where
     #[must_use]
     fn compare_activity(
         &self,
-        left: &PresenceSnapshot<S, C, R, I, V, E>,
-        right: &PresenceSnapshot<S, C, R, I, V, E>,
+        left: &PresenceSnapshot<Sc>,
+        right: &PresenceSnapshot<Sc>,
     ) -> Ordering {
         self.compare_dominance(left, right)
     }
@@ -126,14 +125,14 @@ impl DefaultSubjectProjectionPolicy {
     }
 }
 
-impl<S, C, R, I, V, E> SubjectProjectionPolicy<S, C, R, I, V, E> for DefaultSubjectProjectionPolicy
+impl<Sc> SubjectProjectionPolicy<Sc> for DefaultSubjectProjectionPolicy
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     fn compare_dominance(
         &self,
-        left: &PresenceSnapshot<S, C, R, I, V, E>,
-        right: &PresenceSnapshot<S, C, R, I, V, E>,
+        left: &PresenceSnapshot<Sc>,
+        right: &PresenceSnapshot<Sc>,
     ) -> Ordering {
         Self::activity_rank(left.activity())
             .cmp(&Self::activity_rank(right.activity()))
@@ -145,8 +144,8 @@ where
 
     fn compare_availability(
         &self,
-        left: &PresenceSnapshot<S, C, R, I, V, E>,
-        right: &PresenceSnapshot<S, C, R, I, V, E>,
+        left: &PresenceSnapshot<Sc>,
+        right: &PresenceSnapshot<Sc>,
     ) -> Ordering {
         Self::availability_rank(left.availability())
             .cmp(&Self::availability_rank(right.availability()))
@@ -154,8 +153,8 @@ where
 
     fn compare_activity(
         &self,
-        left: &PresenceSnapshot<S, C, R, I, V, E>,
-        right: &PresenceSnapshot<S, C, R, I, V, E>,
+        left: &PresenceSnapshot<Sc>,
+        right: &PresenceSnapshot<Sc>,
     ) -> Ordering {
         Self::activity_rank(left.activity()).cmp(&Self::activity_rank(right.activity()))
     }
@@ -170,19 +169,18 @@ where
 /// (`dominant_resource`, `dominant_origin`, `availability`, `activity`) only
 /// change on recorded store mutations; `observed_at` and `last_seen` reflect
 /// the latest liveness timestamps across contributing resources when queried.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SubjectPresenceSummary<S, C, R, I, V, E>
+pub struct SubjectPresenceSummary<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     /// The subject represented by the summary.
-    pub subject: S,
+    pub subject: Sc::Subject,
     /// The context where the summary is meaningful.
-    pub context: C,
+    pub context: Sc::Context,
     /// The resource that dominates the summary headline under the chosen policy.
-    pub dominant_resource: Option<R>,
+    pub dominant_resource: Option<Sc::Resource>,
     /// The origin that dominates the summary headline under the chosen policy.
-    pub dominant_origin: I,
+    pub dominant_origin: Sc::Origin,
     /// The most recent observation time across all contributing resources.
     pub observed_at: Timestamp,
     /// The projected availability.
@@ -193,35 +191,96 @@ where
     /// resources.
     pub last_seen: Option<Timestamp>,
     /// The underlying resource snapshots that contributed to the summary.
-    pub resources: Vec<PresenceSnapshot<S, C, R, I, V, E>>,
+    pub resources: Vec<PresenceSnapshot<Sc>>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct SequencedSnapshot<S, C, R, I, V, E>
+impl<Sc> Clone for SubjectPresenceSummary<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        Self {
+            subject: self.subject.clone(),
+            context: self.context.clone(),
+            dominant_resource: self.dominant_resource.clone(),
+            dominant_origin: self.dominant_origin.clone(),
+            observed_at: self.observed_at,
+            availability: self.availability,
+            activity: self.activity,
+            last_seen: self.last_seen,
+            resources: self.resources.clone(),
+        }
+    }
+}
+
+impl<Sc> Debug for SubjectPresenceSummary<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+    Sc::Extension: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubjectPresenceSummary")
+            .field("subject", &self.subject)
+            .field("context", &self.context)
+            .field("dominant_resource", &self.dominant_resource)
+            .field("dominant_origin", &self.dominant_origin)
+            .field("observed_at", &self.observed_at)
+            .field("availability", &self.availability)
+            .field("activity", &self.activity)
+            .field("last_seen", &self.last_seen)
+            .field("resources", &self.resources)
+            .finish()
+    }
+}
+
+impl<Sc> PartialEq for SubjectPresenceSummary<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.subject == other.subject
+            && self.context == other.context
+            && self.dominant_resource == other.dominant_resource
+            && self.dominant_origin == other.dominant_origin
+            && self.observed_at == other.observed_at
+            && self.availability == other.availability
+            && self.activity == other.activity
+            && self.last_seen == other.last_seen
+            && self.resources == other.resources
+    }
+}
+
+impl<Sc> Eq for SubjectPresenceSummary<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Eq,
+    Sc::Extension: Eq,
+{
+}
+
+pub(crate) struct SequencedSnapshot<Sc>
+where
+    Sc: PresenceSchema,
 {
     pub(crate) recorded_sequence: u64,
-    pub(crate) snapshot: PresenceSnapshot<S, C, R, I, V, E>,
+    pub(crate) snapshot: PresenceSnapshot<Sc>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct SubjectProjectionAccumulator<S, C, R, I, V, E>
+pub(crate) struct SubjectProjectionAccumulator<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
-    pub(crate) subject: S,
-    pub(crate) context: C,
-    pub(crate) entries: Vec<SequencedSnapshot<S, C, R, I, V, E>>,
+    pub(crate) subject: Sc::Subject,
+    pub(crate) context: Sc::Context,
+    pub(crate) entries: Vec<SequencedSnapshot<Sc>>,
 }
 
-impl<S, C, R, I, V, E> SubjectProjectionAccumulator<S, C, R, I, V, E>
+impl<Sc> SubjectProjectionAccumulator<Sc>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
-    pub(crate) fn new(entry: SequencedSnapshot<S, C, R, I, V, E>) -> Self {
+    pub(crate) fn new(entry: SequencedSnapshot<Sc>) -> Self {
         Self {
             subject: entry.snapshot.address.subject.clone(),
             context: entry.snapshot.address.context.clone(),
@@ -229,21 +288,19 @@ where
         }
     }
 
-    pub(crate) fn push(&mut self, entry: SequencedSnapshot<S, C, R, I, V, E>) {
+    pub(crate) fn push(&mut self, entry: SequencedSnapshot<Sc>) {
         self.entries.push(entry);
     }
 }
 
-pub(crate) fn group_snapshots_by_subject<S, C, R, I, V, E>(
-    snapshots: Vec<SequencedSnapshot<S, C, R, I, V, E>>,
-) -> Vec<SubjectProjectionAccumulator<S, C, R, I, V, E>>
+pub(crate) fn group_snapshots_by_subject<Sc>(
+    snapshots: Vec<SequencedSnapshot<Sc>>,
+) -> Vec<SubjectProjectionAccumulator<Sc>>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
-    let mut index_by_subject: HashMap<S, usize> = HashMap::new();
-    let mut groups: Vec<SubjectProjectionAccumulator<S, C, R, I, V, E>> = Vec::new();
+    let mut index_by_subject: HashMap<Sc::Subject, usize> = HashMap::new();
+    let mut groups: Vec<SubjectProjectionAccumulator<Sc>> = Vec::new();
 
     for entry in snapshots {
         let subject = entry.snapshot.address.subject.clone();
@@ -259,16 +316,14 @@ where
     groups
 }
 
-pub(crate) fn group_snapshots_by_context<S, C, R, I, V, E>(
-    snapshots: Vec<SequencedSnapshot<S, C, R, I, V, E>>,
-) -> Vec<SubjectProjectionAccumulator<S, C, R, I, V, E>>
+pub(crate) fn group_snapshots_by_context<Sc>(
+    snapshots: Vec<SequencedSnapshot<Sc>>,
+) -> Vec<SubjectProjectionAccumulator<Sc>>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
-    let mut index_by_context: HashMap<C, usize> = HashMap::new();
-    let mut groups: Vec<SubjectProjectionAccumulator<S, C, R, I, V, E>> = Vec::new();
+    let mut index_by_context: HashMap<Sc::Context, usize> = HashMap::new();
+    let mut groups: Vec<SubjectProjectionAccumulator<Sc>> = Vec::new();
 
     for entry in snapshots {
         let context = entry.snapshot.address.context.clone();
@@ -284,17 +339,13 @@ where
     groups
 }
 
-pub(crate) fn summarize_subject<S, C, R, I, V, E, P>(
-    accumulator: SubjectProjectionAccumulator<S, C, R, I, V, E>,
+pub(crate) fn summarize_subject<Sc, P>(
+    accumulator: SubjectProjectionAccumulator<Sc>,
     policy: &P,
-) -> SubjectPresenceSummary<S, C, R, I, V, E>
+) -> SubjectPresenceSummary<Sc>
 where
-    S: PresenceKey,
-    C: PresenceKey,
-    R: PresenceKey,
-    I: PresenceKey,
-    E: ExtensionFacet,
-    P: SubjectProjectionPolicy<S, C, R, I, V, E>,
+    Sc: PresenceSchema,
+    P: SubjectProjectionPolicy<Sc>,
 {
     let dominant = &accumulator
         .entries

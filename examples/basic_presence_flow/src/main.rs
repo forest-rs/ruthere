@@ -11,7 +11,9 @@ use std::{
 };
 
 use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
-use ruthere_core::{Activity, Availability, Expiry, PresenceAddress, Timestamp, Visibility};
+use ruthere_core::{
+    Activity, Availability, Expiry, Never, PresenceAddress, PresenceSchema, Timestamp, Visibility,
+};
 use ruthere_store::{
     InMemoryStore, PresenceEntryKey, RetainedChanges, RetainedGap, StoreChange, StoreChangeKind,
     SubjectPresenceSummary, by_visibility_label,
@@ -29,18 +31,21 @@ struct ResourceId(&'static str);
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct OriginId(&'static str);
 
-type Store = InMemoryStore<SubjectId, ContextId, ResourceId, OriginId, &'static str>;
-type ChangeBatch = RetainedChanges<SubjectId, ContextId, ResourceId, OriginId, &'static str>;
-type Snapshot =
-    ruthere_core::PresenceSnapshot<SubjectId, ContextId, ResourceId, OriginId, &'static str>;
-type Summary = SubjectPresenceSummary<
-    SubjectId,
-    ContextId,
-    ResourceId,
-    OriginId,
-    &'static str,
-    ruthere_core::Never,
->;
+struct DocSchema;
+
+impl PresenceSchema for DocSchema {
+    type Subject = SubjectId;
+    type Context = ContextId;
+    type Resource = ResourceId;
+    type Origin = OriginId;
+    type Visibility = &'static str;
+    type Extension = Never;
+}
+
+type Store = InMemoryStore<DocSchema>;
+type ChangeBatch = RetainedChanges<DocSchema>;
+type Snapshot = ruthere_core::PresenceSnapshot<DocSchema>;
+type Summary = SubjectPresenceSummary<DocSchema>;
 
 const COLOR_BLUE: u8 = 34;
 const COLOR_CYAN: u8 = 36;
@@ -353,11 +358,7 @@ fn print_change_query_or_empty(ui: &Ui, changes: ChangeBatch, empty: &str) {
     print_change_query(ui, changes, empty);
 }
 
-fn print_changes_or_empty(
-    ui: &Ui,
-    changes: &[StoreChange<SubjectId, ContextId, ResourceId, OriginId, &'static str>],
-    empty: &str,
-) {
+fn print_changes_or_empty(ui: &Ui, changes: &[StoreChange<DocSchema>], empty: &str) {
     if changes.is_empty() {
         ui.empty(empty);
         return;
@@ -378,10 +379,7 @@ fn print_retained_gap(ui: &Ui, gap: RetainedGap) {
     ui.detail("store tail", &format!("#{}", gap.last_sequence));
 }
 
-fn print_change(
-    ui: &Ui,
-    change: &StoreChange<SubjectId, ContextId, ResourceId, OriginId, &'static str>,
-) {
+fn print_change(ui: &Ui, change: &StoreChange<DocSchema>) {
     match &change.kind {
         StoreChangeKind::Published(update) => {
             let subject = update.address.subject.0;

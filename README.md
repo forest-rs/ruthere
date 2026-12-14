@@ -47,18 +47,20 @@ The runnable examples live as separate workspace crates under `examples/`.
 ```rust
 use ruthere_beacon::{ExpiryPolicy, PresenceBeacon};
 use ruthere_core::{
-    Activity, Availability, PresenceAddress, Timestamp, Visibility,
+    Activity, Availability, PresenceAddress, Schema, Timestamp, Visibility,
 };
 use ruthere_store::{InMemoryStore, PublishOutcome};
 
-let beacon = PresenceBeacon::new(
+type DocSchema = Schema<&'static str, &'static str, &'static str, &'static str, &'static str>;
+
+let beacon = PresenceBeacon::<DocSchema>::new(
     PresenceAddress::new("alice", "doc-42", Some("browser-tab")),
     "session/browser",
 )
 .with_visibility(Visibility::Restricted("doc-members"))
 .with_expiry_policy(ExpiryPolicy::After(60));
 
-let mut store = InMemoryStore::<&str, &str, &str, &str, &str>::new();
+let mut store = InMemoryStore::<DocSchema>::new();
 
 let outcome = store.publish(
     beacon
@@ -85,8 +87,8 @@ cargo run -p associated_resource_flow
 
 ## Extension Points
 
-- Use application key types for subjects, contexts, resources, origins, and
-  visibility labels.
+- Bundle application key, visibility, and extension types once via
+  `PresenceSchema` (or inline with `Schema<S, C, R, I, V, E>`).
 - Add typed extension facets with `ExtensionFacet` when built-in availability,
   activity, and last-seen facts are not enough.
 - Provide caller-owned visibility policies to filtered store reads and watcher

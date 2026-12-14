@@ -1,41 +1,85 @@
 // Copyright 2026 the ruthere Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use ruthere_core::{ExtensionFacet, Never, PresenceSnapshot, PresenceUpdate, Visibility};
+use core::fmt::{self, Debug};
+use core::marker::PhantomData;
 
-use crate::PresenceEntryKey;
+use ruthere_core::{PresenceSchema, PresenceSnapshot, PresenceUpdate, Visibility};
+
+use crate::SchemaEntryKey;
 
 /// A retained store change with a store-assigned monotonic sequence.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoreChange<S, C, R, I, V, E = Never>
+pub struct StoreChange<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     /// The store-assigned sequence for this change.
     pub sequence: u64,
     /// The kind of retained store change.
-    pub kind: StoreChangeKind<S, C, R, I, V, E>,
+    pub kind: StoreChangeKind<Sc>,
+}
+
+impl<Sc> Clone for StoreChange<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        Self {
+            sequence: self.sequence,
+            kind: self.kind.clone(),
+        }
+    }
+}
+
+impl<Sc> Debug for StoreChange<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+    Sc::Extension: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreChange")
+            .field("sequence", &self.sequence)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl<Sc> PartialEq for StoreChange<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.sequence == other.sequence && self.kind == other.kind
+    }
+}
+
+impl<Sc> Eq for StoreChange<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Eq,
+    Sc::Extension: Eq,
+{
 }
 
 /// A retained store change kind.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StoreChangeKind<S, C, R, I, V, E = Never>
+pub enum StoreChangeKind<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     /// A published presence update that created an entry or changed its
     /// semantic state.
-    Published(PresenceUpdate<S, C, R, I, V, E>),
+    Published(PresenceUpdate<Sc>),
     /// An entry removed automatically because its expiry deadline elapsed.
-    Expired(StoreExpired<S, C, R, I, V>),
+    Expired(StoreExpired<Sc>),
     /// An entry removed explicitly via retraction before expiry.
-    Retracted(StoreRetracted<S, C, R, I, V>),
+    Retracted(StoreRetracted<Sc>),
     /// A redacted removal emitted by visibility-filtered change queries when an
     /// entry transitioned from visible to non-visible for the querying policy.
     ///
     /// This notifies incremental watchers to drop the entry from local state
     /// without revealing the entry's new visibility label or updated facets.
-    Hidden(StoreHidden<S, C, R, I, V>),
+    Hidden(StoreHidden<Sc>),
     /// A complete materialized snapshot emitted by visibility-filtered change
     /// queries when an existing entry transitioned from non-visible to visible
     /// for the querying policy.
@@ -44,34 +88,273 @@ where
     /// incremental watchers to reconstruct the entry completely—including
     /// facets asserted before or while it was hidden—even when the widening
     /// update itself carried no facet changes.
-    Revealed(PresenceSnapshot<S, C, R, I, V, E>),
+    Revealed(PresenceSnapshot<Sc>),
+}
+
+impl<Sc> Clone for StoreChangeKind<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        match self {
+            Self::Published(update) => Self::Published(update.clone()),
+            Self::Expired(expired) => Self::Expired(expired.clone()),
+            Self::Retracted(retracted) => Self::Retracted(retracted.clone()),
+            Self::Hidden(hidden) => Self::Hidden(hidden.clone()),
+            Self::Revealed(snapshot) => Self::Revealed(snapshot.clone()),
+        }
+    }
+}
+
+impl<Sc> Debug for StoreChangeKind<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+    Sc::Extension: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Published(update) => f.debug_tuple("Published").field(update).finish(),
+            Self::Expired(expired) => f.debug_tuple("Expired").field(expired).finish(),
+            Self::Retracted(retracted) => f.debug_tuple("Retracted").field(retracted).finish(),
+            Self::Hidden(hidden) => f.debug_tuple("Hidden").field(hidden).finish(),
+            Self::Revealed(snapshot) => f.debug_tuple("Revealed").field(snapshot).finish(),
+        }
+    }
+}
+
+impl<Sc> PartialEq for StoreChangeKind<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Published(left), Self::Published(right)) => left == right,
+            (Self::Expired(left), Self::Expired(right)) => left == right,
+            (Self::Retracted(left), Self::Retracted(right)) => left == right,
+            (Self::Hidden(left), Self::Hidden(right)) => left == right,
+            (Self::Revealed(left), Self::Revealed(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl<Sc> Eq for StoreChangeKind<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Eq,
+    Sc::Extension: Eq,
+{
 }
 
 /// Retained metadata for an entry removed by expiry.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoreExpired<S, C, R, I, V> {
+pub struct StoreExpired<Sc>
+where
+    Sc: PresenceSchema,
+{
     /// The removed entry key.
-    pub key: PresenceEntryKey<S, C, R, I>,
+    pub key: SchemaEntryKey<Sc>,
     /// The visibility label the entry had when it expired.
-    pub visibility: Visibility<V>,
+    pub visibility: Visibility<Sc::Visibility>,
+    schema: PhantomData<fn() -> Sc>,
+}
+
+impl<Sc> StoreExpired<Sc>
+where
+    Sc: PresenceSchema,
+{
+    /// Creates retained expiry metadata for a removed entry.
+    #[must_use]
+    pub const fn new(key: SchemaEntryKey<Sc>, visibility: Visibility<Sc::Visibility>) -> Self {
+        Self {
+            key,
+            visibility,
+            schema: PhantomData,
+        }
+    }
+}
+
+impl<Sc> Clone for StoreExpired<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            visibility: self.visibility.clone(),
+            schema: PhantomData,
+        }
+    }
+}
+
+impl<Sc> Debug for StoreExpired<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreExpired")
+            .field("key", &self.key)
+            .field("visibility", &self.visibility)
+            .finish()
+    }
+}
+
+impl<Sc> PartialEq for StoreExpired<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.visibility == other.visibility
+    }
+}
+
+impl<Sc> Eq for StoreExpired<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Eq,
+{
 }
 
 /// Retained metadata for an entry removed explicitly via retraction.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoreRetracted<S, C, R, I, V> {
+pub struct StoreRetracted<Sc>
+where
+    Sc: PresenceSchema,
+{
     /// The removed entry key.
-    pub key: PresenceEntryKey<S, C, R, I>,
+    pub key: SchemaEntryKey<Sc>,
     /// The visibility label the entry had when it was retracted.
-    pub visibility: Visibility<V>,
+    pub visibility: Visibility<Sc::Visibility>,
+    schema: PhantomData<fn() -> Sc>,
+}
+
+impl<Sc> StoreRetracted<Sc>
+where
+    Sc: PresenceSchema,
+{
+    /// Creates retained retraction metadata for a removed entry.
+    #[must_use]
+    pub const fn new(key: SchemaEntryKey<Sc>, visibility: Visibility<Sc::Visibility>) -> Self {
+        Self {
+            key,
+            visibility,
+            schema: PhantomData,
+        }
+    }
+}
+
+impl<Sc> Clone for StoreRetracted<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            visibility: self.visibility.clone(),
+            schema: PhantomData,
+        }
+    }
+}
+
+impl<Sc> Debug for StoreRetracted<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreRetracted")
+            .field("key", &self.key)
+            .field("visibility", &self.visibility)
+            .finish()
+    }
+}
+
+impl<Sc> PartialEq for StoreRetracted<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.visibility == other.visibility
+    }
+}
+
+impl<Sc> Eq for StoreRetracted<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Eq,
+{
 }
 
 /// Redacted metadata for an entry that became non-visible to a filtered
 /// observer after a visibility change.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoreHidden<S, C, R, I, V> {
+pub struct StoreHidden<Sc>
+where
+    Sc: PresenceSchema,
+{
     /// The entry key that left the observer's visible set.
-    pub key: PresenceEntryKey<S, C, R, I>,
+    pub key: SchemaEntryKey<Sc>,
     /// The visibility label the entry had immediately before it became
     /// non-visible to the observer.
-    pub previous_visibility: Visibility<V>,
+    pub previous_visibility: Visibility<Sc::Visibility>,
+    schema: PhantomData<fn() -> Sc>,
+}
+
+impl<Sc> StoreHidden<Sc>
+where
+    Sc: PresenceSchema,
+{
+    /// Creates redacted visibility-loss metadata for an entry.
+    #[must_use]
+    pub const fn new(
+        key: SchemaEntryKey<Sc>,
+        previous_visibility: Visibility<Sc::Visibility>,
+    ) -> Self {
+        Self {
+            key,
+            previous_visibility,
+            schema: PhantomData,
+        }
+    }
+}
+
+impl<Sc> Clone for StoreHidden<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            previous_visibility: self.previous_visibility.clone(),
+            schema: PhantomData,
+        }
+    }
+}
+
+impl<Sc> Debug for StoreHidden<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreHidden")
+            .field("key", &self.key)
+            .field("previous_visibility", &self.previous_visibility)
+            .finish()
+    }
+}
+
+impl<Sc> PartialEq for StoreHidden<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.previous_visibility == other.previous_visibility
+    }
+}
+
+impl<Sc> Eq for StoreHidden<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Eq,
+{
 }

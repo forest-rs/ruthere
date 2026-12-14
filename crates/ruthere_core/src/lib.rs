@@ -17,8 +17,10 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::fmt::Debug;
-use core::hash::Hash;
+use core::cmp::Ordering;
+use core::fmt::{self, Debug};
+use core::hash::{Hash, Hasher};
+use core::marker::PhantomData;
 
 /// Key types accepted by the core presence model.
 ///
@@ -52,6 +54,111 @@ impl ExtensionFacet for Never {
         match *self {}
     }
 }
+
+/// Schema bundling the six application-defined type axes for a presence domain.
+///
+/// Applications typically define a zero-sized marker struct implementing
+/// `PresenceSchema` once, then parameterize [`PresenceUpdate`],
+/// [`PresenceSnapshot`], stores, servers, beacons, and policies by that single
+/// schema type instead of repeating six generic parameters.
+///
+/// Types parameterized by a `PresenceSchema` implement standard traits such as
+/// [`Clone`], [`Debug`], [`PartialEq`], [`Eq`], [`Hash`], [`Send`], and
+/// [`Sync`] based solely on the associated types—the schema marker type itself
+/// does not need to derive or implement any of those traits.
+///
+/// For quick prototypes or tests that prefer inline type parameters, use
+/// [`Schema`].
+pub trait PresenceSchema {
+    /// Subject identifier type.
+    type Subject: PresenceKey;
+    /// Context identifier type.
+    type Context: PresenceKey;
+    /// Resource identifier type.
+    type Resource: PresenceKey;
+    /// Origin identifier type.
+    type Origin: PresenceKey;
+    /// Application-defined restricted visibility label type.
+    type Visibility: Clone + PartialEq;
+    /// Application-defined extension facet type (use [`Never`] when unused).
+    type Extension: ExtensionFacet;
+}
+
+type SchemaMarker<S, C, R, I, V, E> = fn() -> (S, C, R, I, V, E);
+
+/// Inline [`PresenceSchema`] adapter for quick prototypes and tests.
+///
+/// Use `Schema<S, C, R, I, V, E>` when you want to supply the six presence axes
+/// inline without declaring a dedicated schema marker type.
+pub struct Schema<S, C, R, I, V, E = Never>(PhantomData<SchemaMarker<S, C, R, I, V, E>>);
+
+impl<S, C, R, I, V, E> Clone for Schema<S, C, R, I, V, E> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S, C, R, I, V, E> Copy for Schema<S, C, R, I, V, E> {}
+
+impl<S, C, R, I, V, E> Default for Schema<S, C, R, I, V, E> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<S, C, R, I, V, E> Debug for Schema<S, C, R, I, V, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Schema").finish()
+    }
+}
+
+impl<S, C, R, I, V, E> PartialEq for Schema<S, C, R, I, V, E> {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl<S, C, R, I, V, E> Eq for Schema<S, C, R, I, V, E> {}
+
+impl<S, C, R, I, V, E> PartialOrd for Schema<S, C, R, I, V, E> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<S, C, R, I, V, E> Ord for Schema<S, C, R, I, V, E> {
+    fn cmp(&self, _other: &Self) -> Ordering {
+        Ordering::Equal
+    }
+}
+
+impl<S, C, R, I, V, E> Hash for Schema<S, C, R, I, V, E> {
+    fn hash<H: Hasher>(&self, _state: &mut H) {}
+}
+
+impl<S, C, R, I, V, E> PresenceSchema for Schema<S, C, R, I, V, E>
+where
+    S: PresenceKey,
+    C: PresenceKey,
+    R: PresenceKey,
+    I: PresenceKey,
+    V: Clone + PartialEq,
+    E: ExtensionFacet,
+{
+    type Subject = S;
+    type Context = C;
+    type Resource = R;
+    type Origin = I;
+    type Visibility = V;
+    type Extension = E;
+}
+
+/// Convenience alias for the [`PresenceAddress`] of a [`PresenceSchema`].
+pub type SchemaAddress<Sc> = PresenceAddress<
+    <Sc as PresenceSchema>::Subject,
+    <Sc as PresenceSchema>::Context,
+    <Sc as PresenceSchema>::Resource,
+>;
 
 /// A monotonic or wall-clock timestamp supplied by the embedding application.
 ///
@@ -291,38 +398,111 @@ impl<S, C, R> PresenceAddress<S, C, R> {
 }
 
 /// A published batch of facet changes from one origin for one addressed scope.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct PresenceUpdate<S, C, R, I, V, E = Never>
+pub struct PresenceUpdate<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     /// The scope of the asserted presence.
-    pub address: PresenceAddress<S, C, R>,
+    pub address: SchemaAddress<Sc>,
     /// The origin that observed or published this update.
     ///
     /// The origin is provenance, not ownership: it may be the subject's own
     /// client, a bridge, a shared system, or another observer.
-    pub origin: I,
+    pub origin: Sc::Origin,
     /// The visibility label carried by the update.
-    pub visibility: Visibility<V>,
+    pub visibility: Visibility<Sc::Visibility>,
     /// When the origin observed or asserted the update.
     pub observed_at: Timestamp,
     /// When the update should expire.
     pub expiry: Expiry,
     /// The facet changes carried by this update.
-    pub changes: Vec<FacetChange<E>>,
+    pub changes: Vec<FacetChange<Sc::Extension>>,
+    schema: PhantomData<fn() -> Sc>,
 }
 
-impl<S, C, R, I, V, E> PresenceUpdate<S, C, R, I, V, E>
+impl<Sc> Clone for PresenceUpdate<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        Self {
+            address: self.address.clone(),
+            origin: self.origin.clone(),
+            visibility: self.visibility.clone(),
+            observed_at: self.observed_at,
+            expiry: self.expiry,
+            changes: self.changes.clone(),
+            schema: PhantomData,
+        }
+    }
+}
+
+impl<Sc> Debug for PresenceUpdate<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+    Sc::Extension: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PresenceUpdate")
+            .field("address", &self.address)
+            .field("origin", &self.origin)
+            .field("visibility", &self.visibility)
+            .field("observed_at", &self.observed_at)
+            .field("expiry", &self.expiry)
+            .field("changes", &self.changes)
+            .finish()
+    }
+}
+
+impl<Sc> PartialEq for PresenceUpdate<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.address == other.address
+            && self.origin == other.origin
+            && self.visibility == other.visibility
+            && self.observed_at == other.observed_at
+            && self.expiry == other.expiry
+            && self.changes == other.changes
+    }
+}
+
+impl<Sc> Eq for PresenceUpdate<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Eq,
+    Sc::Extension: Eq,
+{
+}
+
+impl<Sc> Hash for PresenceUpdate<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Hash,
+    Sc::Extension: Hash,
+{
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.address.hash(state);
+        self.origin.hash(state);
+        self.visibility.hash(state);
+        self.observed_at.hash(state);
+        self.expiry.hash(state);
+        self.changes.hash(state);
+    }
+}
+
+impl<Sc> PresenceUpdate<Sc>
+where
+    Sc: PresenceSchema,
 {
     /// Creates an empty presence update for the given scope and metadata.
     #[must_use]
     pub fn new(
-        address: PresenceAddress<S, C, R>,
-        origin: I,
-        visibility: Visibility<V>,
+        address: SchemaAddress<Sc>,
+        origin: Sc::Origin,
+        visibility: Visibility<Sc::Visibility>,
         observed_at: Timestamp,
         expiry: Expiry,
     ) -> Self {
@@ -333,12 +513,13 @@ where
             observed_at,
             expiry,
             changes: Vec::new(),
+            schema: PhantomData,
         }
     }
 
     /// Appends a facet change and returns the updated value.
     #[must_use]
-    pub fn with_change(mut self, change: FacetChange<E>) -> Self {
+    pub fn with_change(mut self, change: FacetChange<Sc::Extension>) -> Self {
         self.changes.push(change);
         self
     }
@@ -351,7 +532,7 @@ where
 
     /// Appends a change that sets an extension facet.
     #[must_use]
-    pub fn set_extension(self, facet: E) -> Self {
+    pub fn set_extension(self, facet: Sc::Extension) -> Self {
         self.with_change(FacetChange::set_extension(facet))
     }
 
@@ -363,7 +544,7 @@ where
 
     /// Appends a change that clears an extension facet kind.
     #[must_use]
-    pub fn clear_extension(self, kind: E::Kind) -> Self {
+    pub fn clear_extension(self, kind: <Sc::Extension as ExtensionFacet>::Kind) -> Self {
         self.with_change(FacetChange::clear_extension(kind))
     }
 
@@ -405,37 +586,110 @@ where
 }
 
 /// A materialized current view of presence for one scope and origin.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct PresenceSnapshot<S, C, R, I, V, E = Never>
+pub struct PresenceSnapshot<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
 {
     /// The scope of the materialized presence.
-    pub address: PresenceAddress<S, C, R>,
+    pub address: SchemaAddress<Sc>,
     /// The origin whose published facts materialized into this snapshot.
     ///
     /// This remains distinct from both the subject and the optional resource.
-    pub origin: I,
+    pub origin: Sc::Origin,
     /// The carried visibility label.
-    pub visibility: Visibility<V>,
+    pub visibility: Visibility<Sc::Visibility>,
     /// The most recent observation time represented by the snapshot.
     pub observed_at: Timestamp,
     /// The expiry attached to the snapshot.
     pub expiry: Expiry,
     /// The current materialized facets.
-    pub facets: Vec<PresenceFacet<E>>,
+    pub facets: Vec<PresenceFacet<Sc::Extension>>,
+    schema: PhantomData<fn() -> Sc>,
 }
 
-impl<S, C, R, I, V, E> PresenceSnapshot<S, C, R, I, V, E>
+impl<Sc> Clone for PresenceSnapshot<Sc>
 where
-    E: ExtensionFacet,
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        Self {
+            address: self.address.clone(),
+            origin: self.origin.clone(),
+            visibility: self.visibility.clone(),
+            observed_at: self.observed_at,
+            expiry: self.expiry,
+            facets: self.facets.clone(),
+            schema: PhantomData,
+        }
+    }
+}
+
+impl<Sc> Debug for PresenceSnapshot<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+    Sc::Extension: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PresenceSnapshot")
+            .field("address", &self.address)
+            .field("origin", &self.origin)
+            .field("visibility", &self.visibility)
+            .field("observed_at", &self.observed_at)
+            .field("expiry", &self.expiry)
+            .field("facets", &self.facets)
+            .finish()
+    }
+}
+
+impl<Sc> PartialEq for PresenceSnapshot<Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.address == other.address
+            && self.origin == other.origin
+            && self.visibility == other.visibility
+            && self.observed_at == other.observed_at
+            && self.expiry == other.expiry
+            && self.facets == other.facets
+    }
+}
+
+impl<Sc> Eq for PresenceSnapshot<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Eq,
+    Sc::Extension: Eq,
+{
+}
+
+impl<Sc> Hash for PresenceSnapshot<Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Hash,
+    Sc::Extension: Hash,
+{
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.address.hash(state);
+        self.origin.hash(state);
+        self.visibility.hash(state);
+        self.observed_at.hash(state);
+        self.expiry.hash(state);
+        self.facets.hash(state);
+    }
+}
+
+impl<Sc> PresenceSnapshot<Sc>
+where
+    Sc: PresenceSchema,
 {
     /// Creates an empty snapshot for the given scope and metadata.
     #[must_use]
     pub fn new(
-        address: PresenceAddress<S, C, R>,
-        origin: I,
-        visibility: Visibility<V>,
+        address: SchemaAddress<Sc>,
+        origin: Sc::Origin,
+        visibility: Visibility<Sc::Visibility>,
         observed_at: Timestamp,
         expiry: Expiry,
     ) -> Self {
@@ -446,12 +700,20 @@ where
             observed_at,
             expiry,
             facets: Vec::new(),
+            schema: PhantomData,
         }
+    }
+
+    /// Replaces the materialized facets on this snapshot and returns it.
+    #[must_use]
+    pub fn with_facets(mut self, facets: Vec<PresenceFacet<Sc::Extension>>) -> Self {
+        self.facets = facets;
+        self
     }
 
     /// Appends a facet and returns the updated value.
     #[must_use]
-    pub fn with_facet(mut self, facet: PresenceFacet<E>) -> Self {
+    pub fn with_facet(mut self, facet: PresenceFacet<Sc::Extension>) -> Self {
         self.facets.push(facet);
         self
     }
@@ -464,7 +726,7 @@ where
 
     /// Appends an extension facet and returns the updated value.
     #[must_use]
-    pub fn with_extension(self, facet: E) -> Self {
+    pub fn with_extension(self, facet: Sc::Extension) -> Self {
         self.with_facet(PresenceFacet::Extension(facet))
     }
 
@@ -497,7 +759,7 @@ where
 
     /// Returns an iterator over all materialized application-defined extension
     /// facets on this snapshot.
-    pub fn extension_facets(&self) -> impl Iterator<Item = &E> {
+    pub fn extension_facets(&self) -> impl Iterator<Item = &Sc::Extension> {
         self.facets.iter().filter_map(|facet| match facet {
             PresenceFacet::Extension(value) => Some(value),
             PresenceFacet::Builtin(..) => None,
@@ -507,10 +769,13 @@ where
 
 #[cfg(test)]
 mod tests {
+    use core::fmt::Debug;
+    use core::hash::Hash;
+
     use super::{
         Activity, Availability, BuiltinFacet, BuiltinFacetKind, Expiry, ExtensionFacet, Never,
-        PresenceAddress, PresenceFacet, PresenceFacetKind, PresenceSnapshot, PresenceUpdate,
-        Timestamp, Visibility,
+        PresenceAddress, PresenceFacet, PresenceFacetKind, PresenceSchema, PresenceSnapshot,
+        PresenceUpdate, Schema, Timestamp, Visibility,
     };
 
     #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -531,6 +796,17 @@ mod tests {
                 Self::Focus(..) => DemoFacetKind::Focus,
             }
         }
+    }
+
+    struct BareSchema;
+
+    impl PresenceSchema for BareSchema {
+        type Subject = u64;
+        type Context = u64;
+        type Resource = u64;
+        type Origin = u64;
+        type Visibility = &'static str;
+        type Extension = DemoFacet;
     }
 
     #[test]
@@ -569,10 +845,12 @@ mod tests {
 
     #[test]
     fn snapshot_accessors_find_materialized_builtins() {
-        let snapshot = PresenceSnapshot::new(
+        type DemoSchema = Schema<u64, u64, u64, u64, (), DemoFacet>;
+
+        let snapshot = PresenceSnapshot::<DemoSchema>::new(
             PresenceAddress::new(1_u64, 7_u64, Some(3_u64)),
             99_u64,
-            Visibility::<()>::Public,
+            Visibility::Public,
             Timestamp::new(12),
             Expiry::At(Timestamp::new(20)),
         )
@@ -592,7 +870,9 @@ mod tests {
 
     #[test]
     fn update_builder_preserves_scope_and_changes() {
-        let update: PresenceUpdate<u64, u64, u64, u64, &'static str, Never> = PresenceUpdate::new(
+        type PlainSchema = Schema<u64, u64, u64, u64, &'static str, Never>;
+
+        let update = PresenceUpdate::<PlainSchema>::new(
             PresenceAddress::new(10_u64, 20_u64, None::<u64>),
             30_u64,
             Visibility::Restricted("team-a"),
@@ -607,5 +887,13 @@ mod tests {
         assert_eq!(update.address.resource, None);
         assert_eq!(update.observed_at, Timestamp::new(40));
         assert_eq!(update.changes.len(), 2);
+    }
+
+    #[test]
+    fn bare_marker_schema_preserves_standard_traits() {
+        fn assert_traits<T: Clone + Debug + Eq + Hash + PartialEq + Send + Sync>() {}
+
+        assert_traits::<PresenceUpdate<BareSchema>>();
+        assert_traits::<PresenceSnapshot<BareSchema>>();
     }
 }
