@@ -20,11 +20,12 @@
 
 mod policy;
 mod schema;
+mod ui;
 mod views;
 
 use ruthere::{
     Activity, Availability, ExpiryPolicy, PresenceAddress, PresenceBeacon, PresenceEntryKey,
-    PresenceServer, StoreChangeKind, Timestamp, Visibility, WatchScope,
+    PresenceServer, PublishOutcome, StoreChangeKind, Timestamp, Visibility, WatchScope,
 };
 
 use policy::{Viewer, WorkspaceProjectionPolicy};
@@ -32,9 +33,13 @@ use schema::{
     AttentionState, Audience, ContextId, Origin, Resource, Subject, WorkspaceFacet,
     WorkspaceSchema, attention_state,
 };
+use ui::{
+    COLOR_BLUE, COLOR_CYAN, COLOR_GREEN, COLOR_MAGENTA, COLOR_RED, COLOR_YELLOW, StyleFlags, Ui,
+};
 use views::{StallKind, attention_queue, conflict_radar, stall_radar};
 
 fn main() {
+    let ui = Ui::detect();
     let mut server = PresenceServer::<WorkspaceSchema>::new();
 
     let auth_repo = ContextId("repo:ruthere/auth");
@@ -186,12 +191,10 @@ fn main() {
         .poll_visible_scoped(&mut agent_cursor, &payments_scope, &agent_viewer)
         .expect("initial agent poll should succeed");
 
-    println!("=== Human + Agent Workspace Awareness ===");
-    println!(
-        "initial active entries: {}, sequence: {}",
-        server.len(),
-        server.last_sequence()
-    );
+    ui.banner("🤖", "Human + Agent Workspace Awareness");
+    ui.kv("contexts", &format!("{auth_repo}, {payments_repo}"));
+    ui.kv("initial active entries", &server.len().to_string());
+    ui.kv("sequence", &format!("#{}", server.last_sequence()));
 
     // -------------------------------------------------------------------------
     // 2. Conflict Radar & Heartbeat Coalescing
@@ -203,23 +206,50 @@ fn main() {
         refactor_workspace.heartbeat_at(Timestamp::new(110)),
         refactor_supervisor.heartbeat_at(Timestamp::new(110)),
     ]);
-    println!(
-        "\n--- Heartbeat Coalescing ---\n  outcomes: {heartbeat_outcomes:?}\n  sequence unchanged: {} -> {}",
-        seq_before_heartbeats,
-        server.last_sequence()
+    let refreshed_count = heartbeat_outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, PublishOutcome::Refreshed))
+        .count();
+    ui.section("💓", "Heartbeat Coalescing");
+    ui.kv(
+        "liveness heartbeats",
+        &format!(
+            "{}  {refreshed_count}/{} coalesced",
+            ui.badge("REFRESHED", COLOR_GREEN),
+            heartbeat_outcomes.len()
+        ),
+    );
+    ui.kv(
+        "retained sequence",
+        &format!(
+            "#{seq_before_heartbeats} -> #{} {}",
+            server.last_sequence(),
+            ui.dim("(unchanged)")
+        ),
     );
 
     let conflicts = conflict_radar(server.store(), &auth_repo, &human_viewer);
-    println!("\n--- Conflict Radar ({auth_repo}) ---");
+    ui.section("⚠️", &format!("Conflict Radar ({auth_repo})"));
     for conflict in &conflicts {
-        print!("  collision on {}: ", conflict.resource);
-        for (idx, (subject, origins)) in conflict.editors.iter().enumerate() {
-            if idx > 0 {
-                print!(" vs ");
-            }
-            print!("{subject} via {origins:?}");
+        ui.item(&format!(
+            "{}  {}",
+            ui.badge("CONFLICT", COLOR_RED),
+            conflict.resource
+        ));
+        for (subject, origins) in &conflict.editors {
+            let origin_list = origins
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            ui.detail(
+                &subject.to_string(),
+                &format!(
+                    "via {}",
+                    ui.paint(&origin_list, COLOR_BLUE, StyleFlags::BOLD)
+                ),
+            );
         }
-        println!();
     }
 
     // -------------------------------------------------------------------------
@@ -249,41 +279,72 @@ fn main() {
         .poll_visible_scoped(&mut agent_cursor, &payments_scope, &agent_viewer)
         .expect("agent poll should succeed");
 
-    println!("\n--- Scoped Watch on {payments_repo} After Escalation ---");
-    println!(
-        "  human reviewer saw {} event(s); cursor={}",
-        reviewer_events.len(),
-        reviewer_cursor.sequence()
+    ui.section(
+        "👁️",
+        &format!("Scoped Watch on {payments_repo} After Escalation"),
+    );
+    ui.kv(
+        "human reviewer",
+        &format!(
+            "{} event(s)  {}",
+            reviewer_events.len(),
+            ui.dim(&format!("cursor=#{}", reviewer_cursor.sequence()))
+        ),
     );
     for event in &reviewer_events {
         if let StoreChangeKind::Revealed(snapshot) = &event.kind {
-            println!(
-                "    #{} REVEALED {} ({} facets preserved across private->review transition)",
-                event.sequence,
-                snapshot.address.subject,
-                snapshot.facets.len()
+            ui.detail(
+                &format!("seq #{}", event.sequence),
+                &format!(
+                    "{}  {}  {}",
+                    ui.badge("REVEALED", COLOR_MAGENTA),
+                    snapshot.address.subject,
+                    ui.dim(&format!(
+                        "({} facets preserved across private -> review)",
+                        snapshot.facets.len()
+                    ))
+                ),
             );
         }
     }
-    println!(
-        "  other agent saw {} event(s); cursor={} (advanced past invisible traffic)",
-        agent_events.len(),
-        agent_cursor.sequence()
+    ui.kv(
+        "other agent",
+        &format!(
+            "{} event(s)  {}",
+            agent_events.len(),
+            ui.dim(&format!(
+                "cursor=#{} (advanced past invisible traffic)",
+                agent_cursor.sequence()
+            ))
+        ),
     );
 
     let queue = attention_queue(server.store(), &contexts, &human_viewer, bruce);
-    println!("\n--- Attention Queue for {bruce} ---");
+    ui.section("📥", &format!("Attention Queue for {bruce}"));
     for item in &queue {
         let delegator = item
             .delegated_by
             .map_or_else(|| "none".to_owned(), |subject| subject.to_string());
-        println!(
-            "  [since={}] {} in {} — {} (delegated by {})",
-            item.since.get(),
+        let badge = match item.state {
+            AttentionState::NeedsApproval { .. } => ui.badge("NEEDS APPROVAL", COLOR_YELLOW),
+            AttentionState::BlockedOn { .. } => ui.badge("BLOCKED", COLOR_RED),
+            AttentionState::Stalled { .. } => ui.badge("STALLED", COLOR_RED),
+            AttentionState::Working => ui.badge("WORKING", COLOR_GREEN),
+            AttentionState::Done => ui.badge("DONE", COLOR_CYAN),
+        };
+        ui.item(&format!(
+            "{badge}  {} {}",
             item.subject,
-            item.context,
-            item.state,
-            delegator
+            ui.dim(&format!("in {}", item.context))
+        ));
+        ui.detail("reason", &item.state.to_string());
+        ui.detail(
+            "metadata",
+            &format!(
+                "since=t={}, delegated_by={}",
+                item.since.get(),
+                ui.paint(&delegator, COLOR_BLUE, StyleFlags::BOLD)
+            ),
         );
     }
 
@@ -309,11 +370,15 @@ fn main() {
         .next_expiry()
         .expect("test-bot supervisor lease should be scheduled");
     let expired = server.expire(Timestamp::new(140));
-    println!(
-        "\n--- Expiry & Multi-Origin Stall Radar (t=140, next_expiry was t={}) ---",
-        next_deadline.get()
+    ui.section("🚨", "Expiry & Multi-Origin Stall Radar (t=140)");
+    ui.kv(
+        "expiry execution",
+        &format!(
+            "{}  {expired} entry expired {}",
+            ui.badge("EXPIRED", COLOR_YELLOW),
+            ui.dim(&format!("(next_expiry was t={})", next_deadline.get()))
+        ),
     );
-    println!("  expired entries: {expired}");
 
     let alerts = stall_radar(
         server.store(),
@@ -323,18 +388,26 @@ fn main() {
         20,
     );
     for alert in &alerts {
-        let detail = match alert.kind {
-            StallKind::SupervisorReportedStall { reason } => {
-                format!("supervisor stalled: {reason}")
-            }
-            StallKind::LongToolWait { tool, elapsed } => {
-                format!("long tool wait on {tool} ({elapsed} units)")
-            }
-            StallKind::UncorroboratedSelfReport => {
-                "AgentSelf claims Working with no visible supervisor corroboration".to_owned()
-            }
+        let (badge, detail) = match alert.kind {
+            StallKind::SupervisorReportedStall { reason } => (
+                ui.badge("STALLED", COLOR_RED),
+                format!("supervisor stalled: {reason}"),
+            ),
+            StallKind::LongToolWait { tool, elapsed } => (
+                ui.badge("TOOL WAIT", COLOR_YELLOW),
+                format!("long tool wait on {tool} ({elapsed} units)"),
+            ),
+            StallKind::UncorroboratedSelfReport => (
+                ui.badge("UNCORROBORATED", COLOR_MAGENTA),
+                "AgentSelf claims Working with no visible supervisor corroboration".to_owned(),
+            ),
         };
-        println!("  ALERT {} in {}: {}", alert.agent, alert.context, detail);
+        ui.item(&format!(
+            "{badge}  {} {}",
+            alert.agent,
+            ui.dim(&format!("in {}", alert.context))
+        ));
+        ui.detail("signal", &detail);
     }
 
     let refactor_summary = server
@@ -348,10 +421,16 @@ fn main() {
         .expect("refactor-bot summary should exist");
     let dominant_attention = refactor_summary
         .dominant_snapshot()
-        .and_then(attention_state);
-    println!(
-        "  projected headline for {}: dominant_origin={}, attention={:?}",
-        refactor_summary.subject, refactor_summary.dominant_origin, dominant_attention
+        .and_then(attention_state)
+        .map_or_else(|| "none".to_owned(), |state| state.to_string());
+    ui.kv(
+        "projected headline",
+        &format!(
+            "{} -> {}  {}",
+            refactor_summary.subject,
+            ui.paint(&dominant_attention, COLOR_RED, StyleFlags::BOLD),
+            ui.dim(&format!("(origin={})", refactor_summary.dominant_origin))
+        ),
     );
 
     // -------------------------------------------------------------------------
@@ -373,20 +452,29 @@ fn main() {
     let _ = server.retract(&deploy_sup_key);
 
     let stats = server.stats();
-    println!("\n--- StoreStats After Subagent Retraction ---");
-    println!(
-        "  active_entries={}, active_contexts={}, active_subjects={}, expiring_entries={}",
-        stats.active_entries, stats.active_contexts, stats.active_subjects, stats.expiring_entries
+    ui.section("📊", "StoreStats After Subagent Retraction");
+    ui.kv(
+        "live gauges",
+        &format!(
+            "entries={}, contexts={}, subjects={}, expiring={}",
+            stats.active_entries,
+            stats.active_contexts,
+            stats.active_subjects,
+            stats.expiring_entries
+        ),
     );
-    println!(
-        "  recorded={}, refreshed={}, stale={}, retracted={}, expired={}, retained_changes={}",
-        stats.recorded_publishes,
-        stats.refreshed_publishes,
-        stats.ignored_stale_publishes,
-        stats.retracted_entries,
-        stats.expired_entries,
-        stats.retained_changes
+    ui.kv(
+        "lifecycle counters",
+        &format!(
+            "recorded={}, refreshed={}, stale={}, retracted={}, expired={}",
+            stats.recorded_publishes,
+            stats.refreshed_publishes,
+            stats.ignored_stale_publishes,
+            stats.retracted_entries,
+            stats.expired_entries
+        ),
     );
+    ui.kv("retained changes", &stats.retained_changes.to_string());
 }
 
 #[cfg(test)]
