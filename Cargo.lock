@@ -35,6 +35,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "human_agent_workspace"
+version = "0.1.0"
+dependencies = [
+ "ruthere_beacon",
+ "ruthere_core",
+ "ruthere_server",
+ "ruthere_store",
+]
+
+[[package]]
 name = "ruthere_beacon"
 version = "0.1.0"
 dependencies = [

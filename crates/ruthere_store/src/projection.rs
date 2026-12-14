@@ -194,6 +194,25 @@ where
     pub resources: Vec<PresenceSnapshot<Sc>>,
 }
 
+impl<Sc> SubjectPresenceSummary<Sc>
+where
+    Sc: PresenceSchema,
+{
+    /// Returns the snapshot in [`Self::resources`] that won headline dominance
+    /// under the projection policy, if present.
+    ///
+    /// Matches both [`Self::dominant_origin`] and [`Self::dominant_resource`],
+    /// which uniquely identifies one entry in store-produced summaries where
+    /// every resource snapshot shares the same `(subject, context)`.
+    #[must_use]
+    pub fn dominant_snapshot(&self) -> Option<&PresenceSnapshot<Sc>> {
+        self.resources.iter().find(|snapshot| {
+            snapshot.origin == self.dominant_origin
+                && snapshot.address.resource == self.dominant_resource
+        })
+    }
+}
+
 impl<Sc> Clone for SubjectPresenceSummary<Sc>
 where
     Sc: PresenceSchema,
