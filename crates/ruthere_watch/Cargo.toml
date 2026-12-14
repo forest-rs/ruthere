@@ -1,0 +1,20 @@
+[package]
+name = "ruthere_watch"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Runtime-agnostic watch, replication, and resynchronization state machines for ruthere"
+keywords = ["presence", "realtime", "replication", "watch"]
+categories = ["asynchronous", "data-structures", "no-std"]
+
+[dependencies]
+hashbrown.workspace = true
+ruthere_core.workspace = true
+ruthere_server.workspace = true
+ruthere_store.workspace = true
+ruthere_wire.workspace = true
+
+[lints]
+workspace = true
