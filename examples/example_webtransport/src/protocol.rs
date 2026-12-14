@@ -18,11 +18,11 @@ use wtransport::{RecvStream, SendStream};
 use crate::schema::{NetSchema, PrincipalId, ResourceId, RoomId, RoomVisibility};
 
 /// Default maximum encoded frame size (64 KiB) enforced before allocation.
-pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 /// Framing, codec, or transport error on a WebTransport stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ProtocolError {
+pub enum ProtocolError {
     /// Underlying WebTransport stream I/O failure.
     Io(String),
     /// Frame length prefix exceeded the configured maximum before allocation.
@@ -78,14 +78,14 @@ impl From<WireError> for ProtocolError {
 /// Session authentication handshake sent on the first bidirectional stream of
 /// a WebTransport connection.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct AuthRequest {
+pub struct AuthRequest {
     /// Application-issued bearer token identifying the session grant.
-    pub(crate) token: String,
+    pub token: String,
 }
 
 /// Server response to [`AuthRequest`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) enum AuthResponse {
+pub enum AuthResponse {
     /// Session authenticated successfully.
     Accepted {
         /// Server-derived principal identity bound to this connection.
@@ -107,7 +107,7 @@ pub(crate) enum AuthResponse {
 /// Multiplexing header sent as the first frame of every post-authentication
 /// bidirectional stream.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) enum StreamKind {
+pub enum StreamKind {
     /// Single request-response RPC exchange on this bidirectional stream.
     Rpc(RpcRequest),
     /// Long-lived watch stream exchanging `WireWatchRequest` and
@@ -117,7 +117,7 @@ pub(crate) enum StreamKind {
 
 /// Sparse per-facet mutation intent on [`PublishRequest`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) enum FacetPatch<T> {
+pub enum FacetPatch<T> {
     /// Leave the previously asserted facet unchanged.
     #[default]
     Keep,
@@ -133,33 +133,33 @@ pub(crate) enum FacetPatch<T> {
 /// server derives identity and provenance from the authenticated session and
 /// stamps timestamps and lease deadlines from its authoritative clock.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct PublishRequest {
+pub struct PublishRequest {
     /// Target room / context.
-    pub(crate) room: RoomId,
+    pub room: RoomId,
     /// Client device or session resource identifier.
-    pub(crate) resource: ResourceId,
+    pub resource: ResourceId,
     /// Requested visibility label for this entry.
-    pub(crate) visibility: WireVisibility<RoomVisibility>,
+    pub visibility: WireVisibility<RoomVisibility>,
     /// Optional change to the built-in activity facet.
-    pub(crate) activity: FacetPatch<WireActivity>,
+    pub activity: FacetPatch<WireActivity>,
     /// Optional change to the built-in availability facet.
-    pub(crate) availability: FacetPatch<WireAvailability>,
+    pub availability: FacetPatch<WireAvailability>,
     /// Optional change to the custom `StatusFacet::Focus` extension facet.
-    pub(crate) focus: FacetPatch<String>,
+    pub focus: FacetPatch<String>,
 }
 
 /// Explicit graceful departure request for one of the caller's own resources.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct RetractRequest {
+pub struct RetractRequest {
     /// Target room / context.
-    pub(crate) room: RoomId,
+    pub room: RoomId,
     /// Resource identifier to retract.
-    pub(crate) resource: ResourceId,
+    pub resource: ResourceId,
 }
 
 /// One-shot RPC requests accepted after session authentication.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) enum RpcRequest {
+pub enum RpcRequest {
     /// Publishes or refreshes presence for the authenticated principal.
     Publish(PublishRequest),
     /// Gracefully retracts one of the authenticated principal's resources.
@@ -173,7 +173,7 @@ pub(crate) enum RpcRequest {
 
 /// Machine-readable RPC error categories.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) enum RpcErrorCode {
+pub enum RpcErrorCode {
     /// Caller lacks authentication for the requested action.
     Unauthorized,
     /// Caller's session grant forbids the target room, visibility, or operation.
@@ -184,7 +184,7 @@ pub(crate) enum RpcErrorCode {
 
 /// Canonical outcome reported in [`RpcResponse::Published`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) enum PublishReceiptOutcome {
+pub enum PublishReceiptOutcome {
     /// A new semantic change was recorded at `sequence`.
     Recorded,
     /// A liveness-only heartbeat refreshed metadata and lease expiry without
@@ -197,7 +197,7 @@ pub(crate) enum PublishReceiptOutcome {
 
 /// Server response to [`RpcRequest`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) enum RpcResponse {
+pub enum RpcResponse {
     /// Presence publication or heartbeat refresh outcome.
     Published {
         /// Server-assigned observation timestamp.
@@ -234,7 +234,7 @@ pub(crate) enum RpcResponse {
 
 /// Returns the JSON-encoded byte length of `payload` wrapped in a `v1`
 /// [`WireEnvelope`].
-pub(crate) fn encoded_envelope_len<T: Serialize>(payload: &T) -> Result<usize, ProtocolError> {
+pub fn encoded_envelope_len<T: Serialize>(payload: &T) -> Result<usize, ProtocolError> {
     let envelope = WireEnvelope::v1(payload);
     serde_json::to_vec(&envelope)
         .map(|bytes| bytes.len())
@@ -242,7 +242,7 @@ pub(crate) fn encoded_envelope_len<T: Serialize>(payload: &T) -> Result<usize, P
 }
 
 /// Writes one length-prefixed JSON [`WireEnvelope`] frame to `send`.
-pub(crate) async fn write_envelope<T: Serialize>(
+pub async fn write_envelope<T: Serialize>(
     send: &mut SendStream,
     payload: &T,
     max_frame_bytes: usize,
@@ -254,7 +254,7 @@ pub(crate) async fn write_envelope<T: Serialize>(
 /// Reads one length-prefixed JSON [`WireEnvelope`] frame from `recv`,
 /// verifying [`PROTOCOL_VERSION_V1`]. Returns `Ok(None)` on clean EOF before
 /// the start of a frame.
-pub(crate) async fn read_envelope<T: DeserializeOwned>(
+pub async fn read_envelope<T: DeserializeOwned>(
     recv: &mut RecvStream,
     max_frame_bytes: usize,
 ) -> Result<Option<T>, ProtocolError> {
@@ -271,7 +271,7 @@ pub(crate) async fn read_envelope<T: DeserializeOwned>(
 }
 
 /// Writes one 4-byte big-endian length-prefixed JSON frame to `send`.
-pub(crate) async fn write_frame<T: Serialize>(
+pub async fn write_frame<T: Serialize>(
     send: &mut SendStream,
     value: &T,
     max_frame_bytes: usize,
@@ -298,7 +298,7 @@ pub(crate) async fn write_frame<T: Serialize>(
 
 /// Reads one 4-byte big-endian length-prefixed JSON frame from `recv`,
 /// enforcing `max_frame_bytes` before allocating the payload buffer.
-pub(crate) async fn read_frame<T: DeserializeOwned>(
+pub async fn read_frame<T: DeserializeOwned>(
     recv: &mut RecvStream,
     max_frame_bytes: usize,
 ) -> Result<Option<T>, ProtocolError> {

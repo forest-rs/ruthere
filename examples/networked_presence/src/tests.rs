@@ -10,15 +10,17 @@ use ruthere_wire::v1::{ResyncReason, WireActivity, WireAvailability, WireVisibil
 use ruthere_wire::watch::{AsyncWatcher, WatchStepOutcome};
 use ruthere_wire::{ClockDomain, WireLimits};
 
-use crate::client::{ClientError, PresenceClient};
-use crate::protocol::{
+use example_webtransport::client::{ClientError, PresenceClient};
+use example_webtransport::protocol::{
     FacetPatch, MAX_FRAME_BYTES, PublishReceiptOutcome, PublishRequest, RpcErrorCode, RpcResponse,
 };
-use crate::schema::{
+use example_webtransport::schema::{
     Capabilities, NetSchema, PrincipalId, ResourceId, RoomId, RoomVisibility, SessionGrant,
     StatusFacet,
 };
-use crate::server::{ManualClock, NetworkedPresenceServer, PresenceHub, PresenceServerOptions};
+use example_webtransport::server::{
+    ManualClock, NetworkedPresenceServer, PresenceHub, PresenceServerOptions,
+};
 
 fn start_default_server() -> (Arc<ManualClock>, Arc<PresenceHub>, NetworkedPresenceServer) {
     let clock = Arc::new(ManualClock::new(1_000));
@@ -822,6 +824,7 @@ async fn slow_consumer_overflow_and_bounded_frame_rejection() {
             wire_limits: tight_limits,
             watch_queue_capacity: 1,
             max_frame_bytes: MAX_FRAME_BYTES,
+            ..PresenceServerOptions::default()
         },
     ));
     hub.register_token(
