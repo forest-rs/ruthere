@@ -85,8 +85,9 @@ pub type WireSchemaWatchScope<Sc> =
 /// Server-issued opaque token binding a watch stream to one logical
 /// `(observer, scope, visibility policy revision)` view.
 ///
-/// Pairing `ViewToken` with the server `epoch` and store `sequence` inside
-/// [`WatchPosition`] guarantees that a disconnected client whose permissions
+/// Issued by [`crate::watch::WatchHost::view_token`] and carried inside
+/// [`WatchPosition::view`]. Pairing `ViewToken` with the server `epoch` and
+/// store `sequence` guarantees that a disconnected client whose permissions
 /// narrowed or widened—or whose scope changed—cannot silently resume a stale
 /// cursor, even when no store writes occurred while disconnected.
 #[derive(
@@ -112,9 +113,13 @@ impl ViewToken {
 /// Restart- and policy-safe cursor position exchanged across a process
 /// boundary.
 ///
-/// Pairing the store's monotonic `sequence` with a server-instance `epoch` and
-/// a server-issued [`ViewToken`] prevents a reconnecting client from resuming
-/// across server restarts or across observer scope / visibility policy changes.
+/// Produced by [`crate::watch::WatchHost::position_for`],
+/// [`WireBaseline::position`], and [`WireDeltaBatch::to`]; inspected on the
+/// client via [`crate::watch::RemoteReplica::position`] and echoed back in
+/// [`WireWatchRequest::Resume`]. Pairing the store's monotonic `sequence` with
+/// a server-instance `epoch` and a server-issued [`ViewToken`] prevents a
+/// reconnecting client from resuming across server restarts or across observer
+/// scope / visibility policy changes.
 #[derive(
     Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
 )]
@@ -1142,6 +1147,13 @@ where
 
 /// Server-to-watcher stream event for incremental presence replication and
 /// resynchronization.
+///
+/// Produced by [`crate::watch::WatchHost::handle_request`],
+/// [`crate::watch::WatchHost::poll`], and
+/// [`crate::watch::WatchHost::invalidate_session`], optionally buffered per
+/// subscriber in [`crate::watch::BoundedWatchQueue`], and consumed on the
+/// client by [`crate::watch::RemoteReplica::apply_event`] (or automatically
+/// via [`crate::watch::AsyncWatcher::step`]).
 #[derive(Serialize, Deserialize)]
 #[serde(bound(
     serialize = "Sc::Subject: Serialize, Sc::Context: Serialize, Sc::Resource: Serialize, Sc::Origin: Serialize, Sc::Visibility: Serialize, Sc::Extension: WireExtension",
@@ -1286,6 +1298,10 @@ where
 }
 
 /// Watcher-to-server subscription or resume request.
+///
+/// Constructed on the client by [`crate::watch::RemoteReplica::begin_request`]
+/// (or automatically inside [`crate::watch::AsyncWatcher::step`]) and handled
+/// on the server by [`crate::watch::WatchHost::handle_request`].
 ///
 /// Notice that `WireWatchRequest` intentionally omits observer identity and
 /// visibility policy: those belong to the server's authenticated session layer,

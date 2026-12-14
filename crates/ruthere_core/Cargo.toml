@@ -5,9 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 description = "Semantic core types for scoped, time-sensitive presence facts"
 keywords = ["presence", "realtime", "state"]
 categories = ["data-structures", "no-std"]
+exclude = ["docs/"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 

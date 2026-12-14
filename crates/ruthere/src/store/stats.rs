@@ -4,10 +4,12 @@
 /// Point-in-time diagnostic gauges and cumulative lifecycle counters for an
 /// [`crate::InMemoryStore`].
 ///
-/// Computing `StoreStats` is `O(1)` and allocation-free: live gauges read
-/// current index sizes directly immediately after each mutation, while
-/// cumulative counters are maintained incrementally with saturating arithmetic
-/// and never roll back on compaction or removal.
+/// Obtained from [`crate::InMemoryStore::stats`], [`crate::PresenceServer::stats`],
+/// or `ruthere_wire::watch::WatchHost::stats`. Computing `StoreStats` is `O(1)`
+/// and allocation-free: live gauges read current index sizes directly
+/// immediately after each mutation, while cumulative counters are maintained
+/// incrementally with saturating arithmetic and never roll back on compaction
+/// or removal.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct StoreStats {
     /// Number of active `(address, origin)` entries currently stored.

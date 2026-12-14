@@ -3,48 +3,54 @@
 `ruthere` helps Rust applications answer "who or what is here right now?" in a
 way that stays useful once presence stops being a single online/offline bit.
 
-It is for systems where one person, bot, device, shipment, or other subject can
-show up in several places at once: a browser tab editing a document, a phone
-idling in the same workspace, a tracker reporting nearby luggage, or a public
-observer joining a live view. Publishers send small typed updates, and `ruthere`
-keeps the current resource-level state plus the subject-level summaries and
-watcher cursors that applications usually need.
+It is for systems where one person, agent, device, shipment, or other subject
+can show up in several places at once: a browser tab editing a document, a
+phone idling in the same workspace, a coding agent corroborated by an
+independent supervisor, or a public observer joining a live view. Publishers
+send small typed updates, and `ruthere` maintains canonical per-resource,
+per-origin truth alongside derived subject summaries, visibility-filtered
+reads, and restart-safe watcher replication.
 
-Non-goals (for the foundational crates):
+Non-goals (for the published crates):
 
 - transport, auth, or push delivery
-- a mandatory wire format or protocol stack
+- a mandatory wire codec or async runtime
 - durable storage
-- a policy engine for visibility decisions
+- a built-in authorization or policy engine
 
 ## Crates
 
-- `ruthere_core`: dependency-free `#![no_std]` + `alloc` semantic types for
-  schemas, addresses, timestamps, expiry, visibility labels, facets, updates,
-  snapshots, and write-side `beacon` helpers (`PresenceBeacon`, `ExpiryPolicy`).
-- `ruthere`: `#![no_std]` + `alloc` in-process presence runtime re-exporting
-  `ruthere_core` alongside `store` (in-memory reduction, retained changes,
-  expiry execution, visibility-filtered reads, subject projections, and watcher
-  cursors) and `server` (`PresenceServer`, `PresenceIngress`, `PresenceWatch`).
-- `ruthere_wire`: `#![no_std]` + `alloc` portable, versioned (`v1`),
-  format-agnostic wire DTOs (`serde`), untrusted-input validation
-  (`WireLimits`), and runtime-agnostic remote watch/resync replication
-  (`watch`: `WatchHost`, `BoundedWatchQueue`, `RemoteReplica`, `AsyncWatcher`).
+| Crate | Purpose | Dependencies |
+|---|---|---|
+| [`ruthere_core`](crates/ruthere_core) | `#![no_std]` + `alloc` semantic types (`PresenceSchema`, `Schema`, `PresenceAddress`, `Timestamp`, `Expiry`, `Visibility`, facets, `PresenceUpdate`, `PresenceSnapshot`, `PresenceBeacon`) | None |
+| [`ruthere`](crates/ruthere) | `#![no_std]` + `alloc` in-process runtime re-exporting `ruthere_core` alongside `store` (`InMemoryStore`, projections, visibility filtering, `WatcherCursor`, `StoreStats`) and `server` (`PresenceServer`, `PresenceIngress`, `PresenceWatch`) | `ruthere_core`, `hashbrown` |
+| [`ruthere_wire`](crates/ruthere_wire) | `#![no_std]` + `alloc` portable, versioned (`v1`) Serde DTOs, `WireLimits` validation, and runtime-agnostic remote replication (`WatchHost`, `BoundedWatchQueue`, `RemoteReplica`, `WatchTransport`, `AsyncWatcher`) | `ruthere_core`, `ruthere`, `hashbrown`, `serde` |
 
-The runnable examples live as separate workspace crates under `examples/`.
+Most in-process applications need only `ruthere = "0.1"`. Add `ruthere_wire`
+when crossing process or network boundaries, or depend directly on
+`ruthere_core` for lightweight publishers.
+
+The runnable examples live as separate unpublished workspace crates under
+`examples/`.
 
 ## Concepts
 
-- subject: the entity whose presence is described.
-- context: the scope where that presence is meaningful.
-- resource: an optional contributor to a subject's presence in one context,
-  such as a device, tracker, shipment, or shared system.
-- origin: the publisher or observer that asserted the facts.
-- facet: a typed presence fact, either built in or application-defined.
-- watcher cursor: a local retained-log sequence position for incremental
-  polling.
+- **subject:** the entity whose presence is described (human, agent, vehicle,
+  etc.).
+- **context:** the scope where that presence is meaningful (room, document,
+  repo, fleet).
+- **resource:** an optional contributor to a subject's presence in one context,
+  such as a browser tab, worktree, tracker, or terminal session.
+- **origin:** the publisher or observer that asserted the facts (distinct from
+  ownership, enabling independent supervisor observations alongside
+  self-reports).
+- **facet:** a typed presence fact, either built in (`Availability`,
+  `Activity`, `LastSeen`) or application-defined (`ExtensionFacet`).
+- **watcher cursor:** a local retained-log sequence position (`WatcherCursor`)
+  or cross-process `(epoch, view, sequence)` position (`WatchPosition`) for
+  incremental polling and resynchronization.
 
-## Example
+## Quick Start
 
 ```rust
 use ruthere::{
@@ -78,35 +84,43 @@ assert!(summary.is_some());
 
 ## Examples
 
-Run the examples to see the intended call sites:
+Run the examples to see the intended call sites across progressively richer
+scenarios:
 
 ```sh
-cargo run -p basic_presence_flow
-cargo run -p watcher_presence_flow
-cargo run -p associated_resource_flow
-cargo run -p human_agent_workspace
-cargo run -p supervised_worker_fleet
-cargo run -p networked_presence
-cargo run -p lan_presence
+cargo run -p basic_presence_flow       # Minimal beacon + store + projection
+cargo run -p watcher_presence_flow     # Visibility filtering, cursors, compaction, resync
+cargo run -p associated_resource_flow  # Multiple resources and independent origins per subject
+cargo run -p human_agent_workspace     # Mixed human + coding agent presence and supervision
+cargo run -p supervised_worker_fleet   # Multi-task workers, assignment identity, handoffs
+cargo run -p networked_presence        # Certificate-pinned WebTransport replication + admission
+cargo run -p lan_presence              # Optional mDNS/DNS-SD discovery + CLI (demo/list/serve/watch/publish)
 ```
 
 ## Extension Points
 
 - Bundle application key, visibility, and extension types once via
   `PresenceSchema` (or inline with `Schema<S, C, R, I, V, E>`).
-- Add typed extension facets with `ExtensionFacet` when built-in availability,
-  activity, and last-seen facts are not enough.
-- Provide caller-owned visibility policies to filtered store reads and watcher
-  polling.
-- Build transport, durable storage, subscription identity, or protocol mapping
-  in outer crates.
+- Add typed extension facets with `ExtensionFacet` (and `impl_wire_extension!`
+  or a manual `WireExtension` impl for wire serialization).
+- Provide caller-owned `VisibilityPolicy` and `SubjectProjectionPolicy`
+  implementations to filtered reads, projections, and watcher polling.
+- Implement `ruthere_wire::watch::WatchTransport` over any transport
+  (WebTransport, WebSocket, channels, WASM) to drive `AsyncWatcher`.
 
 ## Gotchas
 
 - Visibility in `ruthere_core` is only a label; callers supply policy.
 - Subject summaries are derived projections. Raw per-resource, per-origin
   snapshots remain the canonical stored truth.
+- Expiry is executed explicitly when the caller runs `expire(now)` (scheduled
+  via `next_expiry()`), never implicitly on read. Remote replicas rely on
+  server-authoritative `Expired` events rather than local TTL timers.
 - Retained-log compaction can create gaps. A stale watcher must rebuild from
   current materialized state before continuing incremental polling.
-- Core crates are intended to stay `no_std` where practical; examples are
-  std-only binaries.
+
+## MSRV & License
+
+- **MSRV:** Rust 1.88 (`#![no_std]` + `alloc` for all published crates).
+- **License:** Dual-licensed under [`Apache-2.0`](LICENSE-APACHE) OR
+  [`MIT`](LICENSE-MIT).

@@ -91,6 +91,22 @@ where
 /// Policy used to decide whether a stored entry or retained change is
 /// observable by a particular viewer.
 ///
+/// Pass a `VisibilityPolicy` to any `*_visible*` read or polling method on
+/// [`crate::InMemoryStore`], [`crate::WatcherCursor`],
+/// [`crate::PresenceServer`], or `ruthere_wire::watch::WatchHost`.
+///
+/// You can supply a policy in three ways:
+///
+/// - **Label-only predicate:** use [`by_visibility_label`] when you only need
+///   to inspect [`Visibility`] (for example, allowing `Public` and specific
+///   `Restricted` room labels).
+/// - **Closure over [`VisibilityContext`]:** any `Fn(&VisibilityContext<'_, Sc>) -> bool`
+///   implements `VisibilityPolicy<Sc>` automatically, allowing origin- or
+///   subject-aware checks (such as allowing [`Visibility::Private`] for its
+///   own subject/origin).
+/// - **Named policy struct:** implement `VisibilityPolicy<Sc>` on an
+///   application grant or viewer struct for reuse across store reads.
+///
 /// # Equality Contract
 ///
 /// Stores detect visibility transitions using `PartialEq` on [`Visibility`]
@@ -99,6 +115,33 @@ where
 /// fields that participate in `Sc::Visibility`'s [`PartialEq`] implementation
 /// (and on canonical key fields) so visibility changes always trigger
 /// transitions.
+///
+/// # Example
+///
+/// ```
+/// use ruthere::{Schema, Visibility, VisibilityContext, VisibilityPolicy, by_visibility_label};
+///
+/// type S = Schema<&'static str, &'static str, &'static str, &'static str, &'static str>;
+///
+/// // 1. Label-only policy.
+/// let team_only = by_visibility_label(|vis: &Visibility<&'static str>| {
+///     matches!(vis, Visibility::Public | Visibility::Restricted("team"))
+/// });
+///
+/// // 2. Origin/subject-aware closure policy (handles Visibility::Private).
+/// let viewer = "alice";
+/// let alice_policy = |ctx: &VisibilityContext<'_, S>| match ctx.visibility {
+///     Visibility::Public => true,
+///     Visibility::Restricted("team") => true,
+///     Visibility::Restricted(_) => false,
+///     Visibility::Private => ctx.address.subject == viewer,
+/// };
+///
+/// let addr = ruthere::PresenceAddress::new("alice", "room-1", Some("laptop"));
+/// let ctx = VisibilityContext::new(&addr, &"origin/1", &Visibility::Private);
+/// assert!(!team_only.allows(&ctx));
+/// assert!(alice_policy.allows(&ctx));
+/// ```
 pub trait VisibilityPolicy<Sc>
 where
     Sc: PresenceSchema,

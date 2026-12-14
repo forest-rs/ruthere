@@ -8,11 +8,15 @@ use core::fmt::{self, Debug};
 use hashbrown::HashMap;
 use ruthere_core::{Activity, Availability, PresenceSchema, PresenceSnapshot, Timestamp};
 
-/// Policy used to project raw resource snapshots into a subject-level summary.
+/// Policy used to project raw per-resource [`PresenceSnapshot`]s into a
+/// subject-level [`SubjectPresenceSummary`].
 ///
-/// Policies receive full [`PresenceSnapshot`] values so callers can weigh
-/// built-in facets, application-defined [`ruthere_core::ExtensionFacet`]
-/// values, asserting origins, resource identities, and recency together.
+/// Pass a policy to `*_with_policy` summary methods on
+/// [`crate::InMemoryStore`] (or use [`DefaultSubjectProjectionPolicy`] via the
+/// default summary methods). Policies receive full [`PresenceSnapshot`] values
+/// so callers can weigh built-in facets, application-defined
+/// [`ruthere_core::ExtensionFacet`] values, asserting origins, resource
+/// identities, and recency together.
 ///
 /// When a comparator returns [`Ordering::Equal`], [`crate::InMemoryStore`]
 /// breaks ties deterministically by each entry's last recorded semantic
@@ -22,6 +26,35 @@ use ruthere_core::{Activity, Availability, PresenceSchema, PresenceSnapshot, Tim
 /// whose policies rely on that tie-breaker. Callers that need independent
 /// client-side reconstruction from plain snapshots alone should supply a custom
 /// policy defining a total order over [`PresenceSnapshot`] fields.
+///
+/// # Example
+///
+/// ```
+/// use core::cmp::Ordering;
+/// use ruthere::{
+///     DefaultSubjectProjectionPolicy, PresenceSchema, PresenceSnapshot, SubjectProjectionPolicy,
+/// };
+///
+/// // Prefer supervisor-originated observations before falling back to built-in ranks.
+/// struct SupervisorFirst;
+///
+/// impl<Sc> SubjectProjectionPolicy<Sc> for SupervisorFirst
+/// where
+///     Sc: PresenceSchema<Origin = &'static str>,
+/// {
+///     fn compare_dominance(
+///         &self,
+///         left: &PresenceSnapshot<Sc>,
+///         right: &PresenceSnapshot<Sc>,
+///     ) -> Ordering {
+///         let left_sup = left.origin == "supervisor";
+///         let right_sup = right.origin == "supervisor";
+///         left_sup
+///             .cmp(&right_sup)
+///             .then_with(|| DefaultSubjectProjectionPolicy.compare_dominance(left, right))
+///     }
+/// }
+/// ```
 pub trait SubjectProjectionPolicy<Sc>
 where
     Sc: PresenceSchema,
@@ -160,10 +193,18 @@ where
     }
 }
 
-/// A projected subject-level view for one context.
+/// A derived subject-level presence summary for one `(subject, context)` pair.
 ///
-/// This keeps the calm headline fields most callers want while preserving the
-/// underlying resource snapshots for detailed inspection or UI drill-down.
+/// Obtained from [`crate::InMemoryStore::subject_summary_in_context`],
+/// [`crate::InMemoryStore::subject_summaries_in_context`],
+/// [`crate::InMemoryStore::subject_summaries_for_subject`], and their
+/// `*_visible` / `*_with_policy` counterparts.
+///
+/// This keeps the calm headline fields most callers want while preserving all
+/// contributing [`PresenceSnapshot`]s in [`Self::resources`] for UI drill-down.
+/// Use [`Self::dominant_snapshot`] to locate the exact snapshot that won
+/// dominance (matching both [`Self::dominant_origin`] and
+/// [`Self::dominant_resource`]).
 ///
 /// Under [`DefaultSubjectProjectionPolicy`], the headline fields
 /// (`dominant_resource`, `dominant_origin`, `availability`, `activity`) only

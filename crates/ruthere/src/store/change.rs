@@ -9,6 +9,10 @@ use ruthere_core::{PresenceSchema, PresenceSnapshot, PresenceUpdate, Visibility}
 use crate::SchemaEntryKey;
 
 /// A retained store change with a store-assigned monotonic sequence.
+///
+/// Returned by [`crate::InMemoryStore::changes_since*`](crate::InMemoryStore::changes_since),
+/// [`crate::WatcherCursor::poll*`](crate::WatcherCursor::poll), and
+/// [`crate::PresenceServer::poll*`](crate::PresenceServer::poll).
 pub struct StoreChange<Sc>
 where
     Sc: PresenceSchema,
@@ -62,7 +66,14 @@ where
 {
 }
 
-/// A retained store change kind.
+/// The payload of a retained [`StoreChange`].
+///
+/// Unfiltered change queries (`changes_since`, `poll`, `poll_scoped`) emit
+/// [`Self::Published`], [`Self::Expired`], and [`Self::Retracted`].
+/// Visibility-filtered queries (`*_visible*`) additionally synthesize
+/// [`Self::Hidden`] and [`Self::Revealed`] when an existing entry crosses an
+/// observer's visibility boundary so incremental consumers can stay exact
+/// without leaking restricted state.
 pub enum StoreChangeKind<Sc>
 where
     Sc: PresenceSchema,

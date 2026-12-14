@@ -10,11 +10,67 @@ use crate::{InMemoryStore, RetainedChanges, RetainedStatus, SchemaWatchScope, Vi
 /// The cursor owns only a store sequence position. It does not own watcher
 /// identity, filtering policy, push delivery, or async behavior.
 ///
+/// # Where to Get One and How to Recover from Gaps
+///
+/// - Start at sequence `0` with [`Self::new`] (or at the current tail with
+///   [`Self::from_sequence`] / [`crate::PresenceServer::watcher_cursor_from_current`]
+///   after capturing an initial baseline via
+///   [`InMemoryStore::snapshots_in_scope_visible`]).
+/// - Poll incrementally with [`Self::poll`], [`Self::poll_visible`],
+///   [`Self::poll_scoped`], [`Self::poll_visible_scoped`], or
+///   [`Self::poll_visible_scoped_bounded`].
+/// - If compaction has advanced past the cursor, polling returns
+///   `Err(RetainedGap)` without moving the cursor. Recover by re-reading the
+///   current baseline (`store.snapshots_in_scope_visible(scope, policy)`) and
+///   calling [`Self::reset_to`] with `store.last_sequence()`.
+///
 /// A cursor tracks progress for one logical observer view (a fixed visibility
 /// policy and watch scope). Because successful filtered polls advance the
 /// cursor past excluded changes, widening the watch scope or granting broader
 /// visibility permissions requires rebuilding baseline state from current
 /// materialized snapshots before continuing incremental polling.
+///
+/// # Example
+///
+/// ```
+/// use ruthere::{
+///     Activity, Expiry, InMemoryStore, PresenceAddress, PresenceUpdate, RetainedGap, Schema,
+///     Timestamp, Visibility, WatchScope, WatcherCursor, by_visibility_label,
+/// };
+///
+/// type S = Schema<&'static str, &'static str, &'static str, &'static str, ()>;
+///
+/// let mut store = InMemoryStore::<S>::new();
+/// let public = by_visibility_label(|v: &Visibility<()>| matches!(v, Visibility::Public));
+/// let scope = WatchScope::Context("room-1");
+///
+/// // Capture initial baseline and position the cursor at the matching tail.
+/// let _baseline = store.snapshots_in_scope_visible(&scope, &public);
+/// let mut cursor = WatcherCursor::from_sequence(store.last_sequence());
+///
+/// store.publish(
+///     PresenceUpdate::new(
+///         PresenceAddress::new("alice", "room-1", Some("tab-1")),
+///         "origin/1",
+///         Visibility::Public,
+///         Timestamp::new(10),
+///         Expiry::Never,
+///     )
+///     .set_activity(Activity::Editing),
+/// );
+/// store.compact_changes_through(1);
+///
+/// // Compaction created a gap: rebuild baseline and reset the cursor.
+/// match cursor.poll_visible_scoped(&store, &scope, &public) {
+///     Ok(_) => unreachable!("sequence 1 was compacted"),
+///     Err(RetainedGap { .. }) => {
+///         let rebuilt = store.snapshots_in_scope_visible(&scope, &public);
+///         assert_eq!(rebuilt.len(), 1);
+///         cursor.reset_to(store.last_sequence());
+///     }
+/// }
+/// assert_eq!(cursor.sequence(), 1);
+/// ```
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WatcherCursor {
     sequence: u64,

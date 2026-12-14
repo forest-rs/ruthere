@@ -3,16 +3,97 @@
 
 #![no_std]
 
-//! Semantic core types for scoped, time-sensitive presence facts.
+//! Semantic core types for scoped, time-sensitive presence facts (`#![no_std]` + `alloc`).
 //!
-//! `ruthere_core` owns the vocabulary for publishing presence updates and for
-//! materializing current presence state. It intentionally does not own watcher
-//! identity, store sequencing, subscription delivery, or visibility evaluation.
-//! `PresenceAddress` scopes truth by subject, context, and optional resource,
-//! while `origin` remains a separate publisher axis on updates and snapshots.
-//! A resource may be a direct device, an associated object, a shared tracker, or
-//! another contributor to the subject's presence within one context. Any
-//! interchange or transport model belongs in an outer crate.
+//! `ruthere_core` is the dependency-free vocabulary shared across the `ruthere`
+//! workspace. Depend on it directly when building lightweight publishers or
+//! shared domain-model crates that construct [`PresenceUpdate`] values without
+//! needing an in-memory store.
+//!
+//! # Choosing a Crate
+//!
+//! | Crate | What it provides | When to use it |
+//! |---|---|---|
+//! | **`ruthere_core`** (this crate) | Schemas, addresses, timestamps, expiry, visibility labels, facets, updates, snapshots, and [`PresenceBeacon`] | Lightweight publishers or domain crates that only construct updates or inspect snapshots |
+//! | **`ruthere`** | Re-exports `ruthere_core` plus `InMemoryStore`, projections, visibility filtering, watcher cursors, and `PresenceServer` | Most in-process applications (only one dependency needed) |
+//! | **`ruthere_wire`** | Versioned (`v1`) Serde DTOs, `WireLimits` validation, `WatchHost`, `BoundedWatchQueue`, `RemoteReplica`, and `AsyncWatcher` | Cross-process / networked replication over any transport |
+//!
+//! # How the Types Fit Together
+//!
+//! 1. **Define your domain axes once** by implementing [`PresenceSchema`] on a
+//!    zero-sized marker struct (or inline with [`Schema`] for prototypes and
+//!    tests).
+//! 2. **Address presence** with [`PresenceAddress`] (`subject`, `context`, and
+//!    optional `resource`) plus a separate `origin` identifying who asserted
+//!    the facts. One subject can have multiple concurrent resources and
+//!    multiple independent observers without collapsing into one status bit.
+//! 3. **Build updates** directly with [`PresenceUpdate::new`] or repeatedly
+//!    for one source via [`PresenceBeacon`] and [`ExpiryPolicy`], then pass
+//!    those updates to a store, server, or wire layer.
+//! 4. **Inspect materialized state** through [`PresenceSnapshot`] values
+//!    returned by stores and remote replicas, using built-in accessors
+//!    ([`PresenceSnapshot::availability`], [`PresenceSnapshot::activity`],
+//!    [`PresenceSnapshot::last_seen`]) and [`PresenceSnapshot::extension_facets`].
+//!
+//! `ruthere_core` intentionally does not own store sequencing, watcher
+//! cursors, visibility policy evaluation, serialization, or transport.
+//!
+//! # Example: Custom Schema, Extension Facet, and Beacon
+//!
+//! ```
+//! use ruthere_core::{
+//!     Activity, Availability, ExpiryPolicy, ExtensionFacet, PresenceAddress, PresenceBeacon,
+//!     PresenceSchema, Timestamp, Visibility,
+//! };
+//!
+//! #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+//! enum WorkspaceFacetKind {
+//!     Focus,
+//! }
+//!
+//! #[derive(Clone, Debug, Eq, PartialEq)]
+//! enum WorkspaceFacet {
+//!     Focus(&'static str),
+//! }
+//!
+//! impl ExtensionFacet for WorkspaceFacet {
+//!     type Kind = WorkspaceFacetKind;
+//!
+//!     fn kind(&self) -> Self::Kind {
+//!         match self {
+//!             Self::Focus(_) => WorkspaceFacetKind::Focus,
+//!         }
+//!     }
+//! }
+//!
+//! // Zero-sized schema marker; it does not need to derive Clone/Debug/Eq/Hash.
+//! struct WorkspaceSchema;
+//!
+//! impl PresenceSchema for WorkspaceSchema {
+//!     type Subject = &'static str;
+//!     type Context = &'static str;
+//!     type Resource = &'static str;
+//!     type Origin = &'static str;
+//!     type Visibility = &'static str;
+//!     type Extension = WorkspaceFacet;
+//! }
+//!
+//! let beacon = PresenceBeacon::<WorkspaceSchema>::new(
+//!     PresenceAddress::new("alice", "repo/ruthere", Some("editor-tab")),
+//!     "session/ide",
+//! )
+//! .with_visibility(Visibility::Restricted("team"))
+//! .with_expiry_policy(ExpiryPolicy::After(60_000));
+//!
+//! let update = beacon
+//!     .heartbeat_at(Timestamp::new(1_000))
+//!     .set_availability(Availability::Available)
+//!     .set_activity(Activity::Editing)
+//!     .set_extension(WorkspaceFacet::Focus("reviewing-pr"));
+//!
+//! assert_eq!(update.observed_at, Timestamp::new(1_000));
+//! assert_eq!(update.changes.len(), 4);
+//! ```
 
 extern crate alloc;
 
@@ -28,26 +109,66 @@ use core::marker::PhantomData;
 
 /// Key types accepted by the core presence model.
 ///
-/// The trait is intentionally small so applications can use their own subject,
-/// context, resource, origin, and visibility label types without adapters.
+/// Automatically implemented for every type that implements
+/// `Clone + Debug + Eq + Hash`—applications never implement this trait
+/// manually. Any domain identifier (integers, UUIDs, newtypes, strings, enums)
+/// works directly as a [`PresenceSchema`] `Subject`, `Context`, `Resource`,
+/// `Origin`, or [`ExtensionFacet::Kind`].
 pub trait PresenceKey: Clone + Debug + Eq + Hash {}
 
 impl<T> PresenceKey for T where T: Clone + Debug + Eq + Hash {}
 
-/// A zero-variant helper used when a caller does not need an extension type.
+/// A zero-variant placeholder used when a schema does not need custom
+/// [`ExtensionFacet`]s.
+///
+/// `Never` is the default `E` type parameter on [`Schema`] and can be assigned
+/// to `type Extension = Never;` when implementing [`PresenceSchema`] manually.
+/// `ruthere_wire` also implements `WireExtension` for `Never` out of the box.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Never {}
 
 /// Application-defined extension facets stored alongside built-in presence
-/// facets.
+/// facets ([`Availability`], [`Activity`], and `LastSeen`).
+///
+/// Each extension facet reports a stable [`Self::Kind`]. Stores retain at most
+/// one materialized facet per kind on any `(address, origin)` entry: asserting
+/// a new value with the same kind replaces the previous value, and calling
+/// [`PresenceUpdate::clear_extension`] with that kind removes it.
 ///
 /// Extension facets implement [`PartialEq`] so stores can distinguish semantic
 /// facet transitions from idempotent liveness refreshes.
+///
+/// # Example
+///
+/// ```
+/// use ruthere_core::ExtensionFacet;
+///
+/// #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// enum FacetKind {
+///     CursorLine,
+/// }
+///
+/// #[derive(Clone, Debug, Eq, PartialEq)]
+/// enum EditorFacet {
+///     CursorLine(u32),
+/// }
+///
+/// impl ExtensionFacet for EditorFacet {
+///     type Kind = FacetKind;
+///
+///     fn kind(&self) -> Self::Kind {
+///         match self {
+///             Self::CursorLine(_) => FacetKind::CursorLine,
+///         }
+///     }
+/// }
+/// ```
 pub trait ExtensionFacet: Clone + PartialEq {
-    /// A stable kind identifier used to clear a previously asserted facet.
+    /// A stable kind identifier used to replace or clear a previously asserted
+    /// facet (for example via [`PresenceUpdate::clear_extension`]).
     type Kind: PresenceKey;
 
-    /// Returns the kind of this extension facet.
+    /// Returns the kind discriminant of this extension facet.
     fn kind(&self) -> Self::Kind;
 }
 
@@ -158,6 +279,9 @@ where
 }
 
 /// Convenience alias for the [`PresenceAddress`] of a [`PresenceSchema`].
+///
+/// Pass this to [`PresenceBeacon::new`], [`PresenceUpdate::new`], store
+/// address lookups, and entry-key constructors.
 pub type SchemaAddress<Sc> = PresenceAddress<
     <Sc as PresenceSchema>::Subject,
     <Sc as PresenceSchema>::Context,
@@ -166,9 +290,11 @@ pub type SchemaAddress<Sc> = PresenceAddress<
 
 /// A monotonic or wall-clock timestamp supplied by the embedding application.
 ///
-/// The core only requires timestamps to be comparable. Higher-level crates can
-/// decide whether the value represents unix milliseconds, logical time, or
-/// another domain-specific clock.
+/// `ruthere_core` only requires timestamps to be totally ordered. Callers
+/// supply timestamps from their own clock (for example Unix milliseconds,
+/// monotonic milliseconds, or logical ticks) and pass them to
+/// [`PresenceUpdate::new`], [`PresenceBeacon::update_at`],
+/// [`PresenceBeacon::heartbeat_at`], [`Expiry::At`], and store expiry passes.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Timestamp(u64);
 
@@ -186,17 +312,24 @@ impl Timestamp {
     }
 }
 
-/// Expiry attached to presence updates and snapshots.
+/// Expiry attached to [`PresenceUpdate`]s and materialized
+/// [`PresenceSnapshot`]s.
+///
+/// Usually constructed via [`ExpiryPolicy::resolve`] inside a
+/// [`PresenceBeacon`], or explicitly via [`Expiry::At`] / [`Expiry::Never`].
+/// Stores do not evict expired entries implicitly during reads; the embedding
+/// application advances expiry explicitly (for example by scheduling
+/// `store.expire(now)` from `store.next_expiry()`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Expiry {
     /// The asserted presence does not expire automatically.
     Never,
-    /// The asserted presence expires once the given timestamp is reached.
+    /// The asserted presence expires once `now >= deadline` (inclusive).
     At(Timestamp),
 }
 
 impl Expiry {
-    /// Returns `true` when this expiry has elapsed by `now`.
+    /// Returns `true` when this expiry has elapsed by `now` (`deadline <= now`).
     #[must_use]
     pub fn is_expired_by(self, now: Timestamp) -> bool {
         match self {
@@ -206,10 +339,12 @@ impl Expiry {
     }
 }
 
-/// A visibility label carried by presence facts.
+/// A visibility label carried by [`PresenceUpdate`]s and [`PresenceSnapshot`]s.
 ///
-/// The core does not interpret the `Restricted` payload. Stores or outer policy
-/// layers decide whether a particular observer can see a labeled fact.
+/// Attach a label via [`PresenceBeacon::with_visibility`] or
+/// [`PresenceUpdate::new`]. `ruthere_core` does not interpret the `Restricted`
+/// payload or enforce access control; callers supply a `VisibilityPolicy` to
+/// filtered store reads and watcher polling in `ruthere`.
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Visibility<V> {
     /// Visible without further policy checks.
@@ -401,7 +536,27 @@ impl<S, C, R> PresenceAddress<S, C, R> {
     }
 }
 
-/// A published batch of facet changes from one origin for one addressed scope.
+/// A published batch of sparse facet changes from one origin for one addressed
+/// scope.
+///
+/// # Where to Get One and Where It Goes
+///
+/// - **Construct** one directly with [`Self::new`] or repeatedly for a single
+///   source with [`PresenceBeacon::update_at`] / [`PresenceBeacon::heartbeat_at`].
+/// - **Chain** built-in or extension edits via [`Self::set_availability`],
+///   [`Self::set_activity`], [`Self::set_last_seen`], [`Self::set_extension`],
+///   and the corresponding `clear_*` helpers.
+/// - **Publish** it into `ruthere::InMemoryStore::publish`,
+///   `ruthere::PresenceServer::receive`, `ruthere_wire::watch::WatchHost::receive`,
+///   or convert it to a portable DTO with `ruthere_wire::v1::WireUpdate::from_canonical`.
+///
+/// # Sparse Update Semantics
+///
+/// Updates are sparse patches, not full replacements: facet kinds omitted from
+/// [`Self::changes`] keep their previously stored values on an existing
+/// `(address, origin)` entry. Use `clear_*` to remove an earlier facet. If
+/// multiple changes in [`Self::changes`] target the same facet kind, stores
+/// reduce them to the effective final operation for that kind.
 pub struct PresenceUpdate<Sc>
 where
     Sc: PresenceSchema,
@@ -589,7 +744,27 @@ where
     }
 }
 
-/// A materialized current view of presence for one scope and origin.
+/// A materialized current view of presence for one `(address, origin)` entry.
+///
+/// # Where You Get One
+///
+/// Applications normally receive `PresenceSnapshot` values from read APIs
+/// rather than constructing them directly:
+///
+/// - `ruthere::InMemoryStore` (`snapshot`, `snapshots_in_context`,
+///   `snapshots_for_subject`, `snapshots_in_scope`, and their `*_visible`
+///   counterparts),
+/// - `ruthere::SubjectPresenceSummary::resources` and `dominant_snapshot()`,
+/// - `ruthere::StoreChangeKind::Revealed` when a hidden entry becomes visible
+///   to a filtered watcher, and
+/// - `ruthere_wire::watch::RemoteReplica` (`snapshot`, `snapshots`,
+///   `snapshots_in_context`, `snapshots_for_subject`, `snapshots_for_address`).
+///
+/// Store-produced snapshots contain at most one materialized facet per
+/// [`PresenceFacetKind`] in deterministic first-insertion order. Use the
+/// typed accessors ([`Self::availability`], [`Self::activity`],
+/// [`Self::last_seen`], [`Self::extension_facets`]) to read facets without
+/// scanning [`Self::facets`] manually.
 pub struct PresenceSnapshot<Sc>
 where
     Sc: PresenceSchema,
