@@ -10,10 +10,10 @@ observer joining a live view. Publishers send small typed updates, and `ruthere`
 keeps the current resource-level state plus the subject-level summaries and
 watcher cursors that applications usually need.
 
-Non-goals:
+Non-goals (for the foundational crates):
 
 - transport, auth, or push delivery
-- a wire format or protocol stack
+- a mandatory wire format or protocol stack
 - durable storage
 - a policy engine for visibility decisions
 
@@ -28,6 +28,9 @@ Non-goals:
   ingest, expiry, and watcher polling.
 - `ruthere_beacon`: write-side helpers for building `PresenceUpdate` values
   from stable publication metadata.
+- `ruthere_wire`: `no_std + alloc` portable, versioned (`v1`), format-agnostic
+  wire DTOs (`serde`) and untrusted-input validation (`WireLimits`) sitting at
+  the process boundary without adding `serde` to the four foundational crates.
 
 The runnable examples live as separate workspace crates under `examples/`.
 
