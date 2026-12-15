@@ -1,0 +1,38 @@
+<!-- Instructions
+
+This changelog follows the patterns described here: <https://keepachangelog.com/en/>.
+
+Subheadings to categorize changes are `added, changed, deprecated, removed, fixed, security`.
+
+-->
+
+# Changelog
+
+The latest release notes for `ruthere_wire` are for [0.1.0](#010-2026-12-15).
+
+## [Unreleased]
+
+## [0.1.0][] (2026-12-15)
+
+This release has an [MSRV][] of 1.88.
+
+This is the initial release.
+
+### Added
+
+- Encode updates, snapshots, subject summaries and watch messages with the
+  versioned `v1` Serde types. Choose the codec and transport in your application.
+- Validate collection sizes with `WireLimits`. Use `WatchHost::try_receive`
+  to check that updates keep snapshots and baselines within those limits.
+- Subscribe to a visible baseline and apply incremental changes to a
+  `RemoteReplica`. The server decides when entries expire.
+- Resume a watch after reconnecting or request a fresh baseline after a
+  server restart, a change in scope or visibility, or a gap in delivery.
+- Bound pending events with `BoundedWatchQueue` and drive `AsyncWatcher`
+  over a custom `WatchTransport`. The crate supports `no_std` with allocation
+  and leaves the async runtime to the application.
+
+[Unreleased]: https://github.com/forest-rs/ruthere/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/forest-rs/ruthere/releases/tag/v0.1.0
+
+[MSRV]: https://github.com/forest-rs/ruthere#msrv--license

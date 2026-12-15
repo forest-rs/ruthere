@@ -1,0 +1,38 @@
+<!-- Instructions
+
+This changelog follows the patterns described here: <https://keepachangelog.com/en/>.
+
+Subheadings to categorize changes are `added, changed, deprecated, removed, fixed, security`.
+
+-->
+
+# Changelog
+
+The latest release notes for `ruthere` are for [0.1.0](#010-2026-12-15).
+
+## [Unreleased]
+
+## [0.1.0][] (2026-12-15)
+
+This release has an [MSRV][] of 1.88.
+
+This is the initial release.
+
+### Added
+
+- Publish updates to `InMemoryStore` and query snapshots by subject, context
+  or address. The store tracks each origin separately, coalesces heartbeats
+  and ignores stale updates to live entries.
+- Filter snapshots with a visibility policy and combine visible resources into
+  a subject summary. Choose how the store ranks competing observations.
+- Retract entries explicitly or schedule expiry with `next_expiry` and
+  `expire`. Inspect live counts and lifecycle counters with `StoreStats`.
+- Follow scoped changes with `WatcherCursor`. Rebuild from current snapshots
+  when the retained history no longer covers the cursor.
+- Use `PresenceServer` for in-process publishing and watching. The crate
+  re-exports `ruthere_core` and supports `no_std` with allocation.
+
+[Unreleased]: https://github.com/forest-rs/ruthere/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/forest-rs/ruthere/releases/tag/v0.1.0
+
+[MSRV]: https://github.com/forest-rs/ruthere#msrv--license
