@@ -1,10 +1,11 @@
 // Copyright 2026 the ruthere Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use alloc::vec::Vec;
 use core::fmt::{self, Debug};
 use core::future::Future;
 
-use ruthere::SchemaWatchScope;
+use ruthere::{SchemaWatchScope, StoreChange};
 use ruthere_core::PresenceSchema;
 
 use super::{ApplyOutcome, RemoteReplica, ReplicaError};
@@ -200,7 +201,38 @@ where
     /// after [`Self::replace_transport`], after [`Self::set_scope`], or after
     /// a `ResyncRequired` event), then awaits and applies the next server
     /// event.
+    ///
+    /// Use [`Self::step_with_changes`] when you also need the exact canonical
+    /// [`StoreChange`] records applied during a [`WatchStepOutcome::DeltaApplied`]
+    /// turn.
     pub async fn step(&mut self) -> Result<WatchStepOutcome, WatchDriverError<T::Error>>
+    where
+        T: WatchTransport<Sc>,
+    {
+        let (outcome, _) = self.step_inner(false).await?;
+        Ok(outcome)
+    }
+
+    /// Advances the watch stream by one protocol turn and returns both the
+    /// [`WatchStepOutcome`] and the exact canonical [`StoreChange`] records
+    /// applied from a [`WatchStepOutcome::DeltaApplied`] turn.
+    ///
+    /// For non-delta outcomes (`BaselineApplied`, `DuplicateIgnored`,
+    /// `StaleEventIgnored`, `ResyncRequired`, `StreamClosed`), the returned
+    /// change vector is empty.
+    pub async fn step_with_changes(
+        &mut self,
+    ) -> Result<(WatchStepOutcome, Vec<StoreChange<Sc>>), WatchDriverError<T::Error>>
+    where
+        T: WatchTransport<Sc>,
+    {
+        self.step_inner(true).await
+    }
+
+    async fn step_inner(
+        &mut self,
+        collect_changes: bool,
+    ) -> Result<(WatchStepOutcome, Vec<StoreChange<Sc>>), WatchDriverError<T::Error>>
     where
         T: WatchTransport<Sc>,
     {
@@ -220,35 +252,46 @@ where
             .map_err(WatchDriverError::Transport)?
         else {
             self.needs_request = true;
-            return Ok(WatchStepOutcome::StreamClosed);
+            return Ok((WatchStepOutcome::StreamClosed, Vec::new()));
         };
 
-        match self
-            .replica
-            .apply_event(event, &self.limits)
-            .map_err(WatchDriverError::Replica)?
-        {
+        let (apply_outcome, changes) = if collect_changes {
+            self.replica
+                .apply_event_with_changes(event, &self.limits)
+                .map_err(WatchDriverError::Replica)?
+        } else {
+            (
+                self.replica
+                    .apply_event(event, &self.limits)
+                    .map_err(WatchDriverError::Replica)?,
+                Vec::new(),
+            )
+        };
+
+        let outcome = match apply_outcome {
             ApplyOutcome::BaselineApplied {
                 position,
                 snapshot_count,
-            } => Ok(WatchStepOutcome::BaselineApplied {
+            } => WatchStepOutcome::BaselineApplied {
                 position,
                 snapshot_count,
-            }),
+            },
             ApplyOutcome::DeltaApplied {
                 position,
                 applied_changes,
-            } => Ok(WatchStepOutcome::DeltaApplied {
+            } => WatchStepOutcome::DeltaApplied {
                 position,
                 applied_changes,
-            }),
-            ApplyOutcome::DuplicateIgnored => Ok(WatchStepOutcome::DuplicateIgnored),
-            ApplyOutcome::StaleEventIgnored => Ok(WatchStepOutcome::StaleEventIgnored),
+            },
+            ApplyOutcome::DuplicateIgnored => WatchStepOutcome::DuplicateIgnored,
+            ApplyOutcome::StaleEventIgnored => WatchStepOutcome::StaleEventIgnored,
             ApplyOutcome::ResyncRequired(reason) => {
                 self.needs_request = true;
-                Ok(WatchStepOutcome::ResyncRequired(reason))
+                WatchStepOutcome::ResyncRequired(reason)
             }
-        }
+        };
+
+        Ok((outcome, changes))
     }
 }
 

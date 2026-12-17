@@ -331,10 +331,10 @@ pub enum Expiry {
 impl Expiry {
     /// Returns `true` when this expiry has elapsed by `now` (`deadline <= now`).
     #[must_use]
-    pub fn is_expired_by(self, now: Timestamp) -> bool {
+    pub const fn is_expired_by(self, now: Timestamp) -> bool {
         match self {
             Self::Never => false,
-            Self::At(deadline) => deadline <= now,
+            Self::At(deadline) => deadline.get() <= now.get(),
         }
     }
 }
@@ -938,6 +938,28 @@ where
         })
     }
 
+    /// Returns `true` when this snapshot's [`Self::expiry`] deadline has
+    /// elapsed by `now`.
+    ///
+    /// Equivalent to `self.expiry.is_expired_by(now)`.
+    #[must_use]
+    pub const fn is_expired_by(&self, now: Timestamp) -> bool {
+        self.expiry.is_expired_by(now)
+    }
+
+    /// Returns the materialized application-defined extension facet matching
+    /// `kind`, if present.
+    ///
+    /// Direct sibling to [`Self::availability`], [`Self::activity`], and
+    /// [`Self::last_seen`] for schemas with custom [`ExtensionFacet`] types.
+    #[must_use]
+    pub fn extension_facet(
+        &self,
+        kind: &<Sc::Extension as ExtensionFacet>::Kind,
+    ) -> Option<&Sc::Extension> {
+        self.extension_facets().find(|facet| &facet.kind() == kind)
+    }
+
     /// Returns an iterator over all materialized application-defined extension
     /// facets on this snapshot.
     pub fn extension_facets(&self) -> impl Iterator<Item = &Sc::Extension> {
@@ -1043,6 +1065,12 @@ mod tests {
         assert_eq!(snapshot.availability(), Some(Availability::Available));
         assert_eq!(snapshot.activity(), Some(Activity::Observing));
         assert_eq!(snapshot.last_seen(), Some(Timestamp::new(11)));
+        assert!(!snapshot.is_expired_by(Timestamp::new(19)));
+        assert!(snapshot.is_expired_by(Timestamp::new(20)));
+        assert_eq!(
+            snapshot.extension_facet(&DemoFacetKind::Focus),
+            Some(&DemoFacet::Focus(5))
+        );
         assert_eq!(
             snapshot.extension_facets().collect::<alloc::vec::Vec<_>>(),
             alloc::vec![&DemoFacet::Focus(5)]

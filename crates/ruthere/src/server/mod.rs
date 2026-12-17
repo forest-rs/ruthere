@@ -98,6 +98,18 @@ where
         self.store.is_empty()
     }
 
+    /// Returns `true` when an entry is currently stored for `key`.
+    #[must_use]
+    pub fn contains_key(&self, key: &SchemaEntryKey<Sc>) -> bool {
+        self.store.contains_key(key)
+    }
+
+    /// Returns the number of stored entries matching `scope`.
+    #[must_use]
+    pub fn len_in_scope(&self, scope: &SchemaWatchScope<Sc>) -> usize {
+        self.store.len_in_scope(scope)
+    }
+
     /// Returns the most recently assigned store sequence.
     #[must_use]
     pub const fn last_sequence(&self) -> u64 {
@@ -158,6 +170,22 @@ where
     /// sequence when an active entry existed.
     pub fn retract(&mut self, key: &SchemaEntryKey<Sc>) -> Option<u64> {
         self.store.retract(key)
+    }
+
+    /// Explicitly removes all stored entries matching `scope` in deterministic
+    /// entry insertion order, returning how many entries were removed.
+    pub fn retract_scope(&mut self, scope: &SchemaWatchScope<Sc>) -> usize {
+        self.store.retract_scope(scope)
+    }
+
+    /// Explicitly removes all stored entries whose `(address, origin)` key
+    /// satisfies `predicate` in deterministic entry insertion order, returning
+    /// how many entries were removed.
+    pub fn retract_where<F>(&mut self, predicate: F) -> usize
+    where
+        F: FnMut(&SchemaEntryKey<Sc>) -> bool,
+    {
+        self.store.retract_where(predicate)
     }
 
     /// Applies expiry and returns how many entries were removed.

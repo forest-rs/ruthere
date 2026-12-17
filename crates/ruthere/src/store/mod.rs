@@ -30,7 +30,8 @@ pub use projection::{
     DefaultSubjectProjectionPolicy, SubjectPresenceSummary, SubjectProjectionPolicy,
 };
 use projection::{
-    SequencedSnapshot, group_snapshots_by_context, group_snapshots_by_subject, summarize_subject,
+    SequencedSnapshot, group_snapshots_by_context, group_snapshots_by_subject,
+    group_snapshots_by_subject_and_context, summarize_subject,
 };
 pub use retained::{RetainedGap, RetainedResult, RetainedStatus};
 use ruthere_core::{
@@ -121,6 +122,26 @@ impl<S, C, R, I> PresenceEntryKey<S, C, R, I> {
     #[must_use]
     pub const fn new(address: PresenceAddress<S, C, R>, origin: I) -> Self {
         Self { address, origin }
+    }
+}
+
+impl<Sc> From<&PresenceSnapshot<Sc>>
+    for PresenceEntryKey<Sc::Subject, Sc::Context, Sc::Resource, Sc::Origin>
+where
+    Sc: PresenceSchema,
+{
+    fn from(snapshot: &PresenceSnapshot<Sc>) -> Self {
+        Self::new(snapshot.address.clone(), snapshot.origin.clone())
+    }
+}
+
+impl<Sc> From<&PresenceUpdate<Sc>>
+    for PresenceEntryKey<Sc::Subject, Sc::Context, Sc::Resource, Sc::Origin>
+where
+    Sc: PresenceSchema,
+{
+    fn from(update: &PresenceUpdate<Sc>) -> Self {
+        Self::new(update.address.clone(), update.origin.clone())
     }
 }
 
@@ -609,6 +630,44 @@ where
         self.entries.is_empty()
     }
 
+    /// Returns `true` when an entry is currently stored for `key` (`O(1)`).
+    ///
+    /// Prefer this over [`Self::snapshot`] when checking membership or
+    /// computing capacity deltas without cloning materialized facets.
+    #[must_use]
+    pub fn contains_key(&self, key: &SchemaEntryKey<Sc>) -> bool {
+        self.key_to_id.contains_key(key)
+    }
+
+    /// Returns the number of stored entries matching `scope` without cloning
+    /// snapshots or facets.
+    ///
+    /// Runs in `O(1)` expected time for [`WatchScope::All`],
+    /// [`WatchScope::Context`], and [`WatchScope::Subject`], and
+    /// `O(min(|subject|, |context|) * log(max(|subject|, |context|)))` for
+    /// [`WatchScope::SubjectInContext`].
+    #[must_use]
+    pub fn len_in_scope(&self, scope: &SchemaWatchScope<Sc>) -> usize {
+        match scope {
+            WatchScope::All => self.entries.len(),
+            WatchScope::Context(context) => self.by_context.get(context).map_or(0, BTreeSet::len),
+            WatchScope::Subject(subject) => self.by_subject.get(subject).map_or(0, BTreeSet::len),
+            WatchScope::SubjectInContext { subject, context } => {
+                let (Some(subject_ids), Some(context_ids)) =
+                    (self.by_subject.get(subject), self.by_context.get(context))
+                else {
+                    return 0;
+                };
+                let (smaller, larger) = if subject_ids.len() <= context_ids.len() {
+                    (subject_ids, context_ids)
+                } else {
+                    (context_ids, subject_ids)
+                };
+                smaller.iter().filter(|id| larger.contains(*id)).count()
+            }
+        }
+    }
+
     /// Returns the most recently assigned store sequence.
     #[must_use]
     pub const fn last_sequence(&self) -> u64 {
@@ -701,7 +760,7 @@ where
         let has_pending = self
             .changes
             .range(start..)
-            .any(|entry| scope.matches(change_address(&entry.change.kind)));
+            .any(|entry| scope.matches(entry.change.address()));
         self.retained_status_for(sequence, has_pending)
     }
 
@@ -731,8 +790,7 @@ where
         }
         let start = self.first_change_index_after(sequence);
         let has_pending = self.changes.range(start..).any(|entry| {
-            scope.matches(change_address(&entry.change.kind))
-                && change_is_visible(entry, visibility)
+            scope.matches(entry.change.address()) && change_is_visible(entry, visibility)
         });
         self.retained_status_for(sequence, has_pending)
     }
@@ -761,7 +819,7 @@ where
         Ok(self
             .changes
             .range(start..)
-            .filter(|entry| scope.matches(change_address(&entry.change.kind)))
+            .filter(|entry| scope.matches(entry.change.address()))
             .map(|entry| entry.change.clone())
             .collect())
     }
@@ -810,7 +868,7 @@ where
         Ok(self
             .changes
             .range(start..)
-            .filter(|entry| scope.matches(change_address(&entry.change.kind)))
+            .filter(|entry| scope.matches(entry.change.address()))
             .filter_map(|entry| visible_change_for(entry, visibility))
             .collect())
     }
@@ -845,7 +903,7 @@ where
 
         if max_changes == 0 {
             for entry in self.changes.range(start..) {
-                if scope.matches(change_address(&entry.change.kind))
+                if scope.matches(entry.change.address())
                     && visible_change_for(entry, visibility).is_some()
                 {
                     return Ok((Vec::new(), since));
@@ -856,7 +914,7 @@ where
 
         let mut collected = Vec::new();
         for entry in self.changes.range(start..) {
-            if !scope.matches(change_address(&entry.change.kind)) {
+            if !scope.matches(entry.change.address()) {
                 continue;
             }
             if let Some(change) = visible_change_for(entry, visibility) {
@@ -1014,6 +1072,84 @@ where
     /// per-entry state immediately without retaining a tombstone.
     pub fn retract(&mut self, key: &SchemaEntryKey<Sc>) -> Option<u64> {
         let entry_id = *self.key_to_id.get(key)?;
+        Some(self.retract_entry_by_id(entry_id))
+    }
+
+    /// Explicitly retracts all stored entries matching `scope` in deterministic
+    /// entry insertion order, recording a [`StoreChangeKind::Retracted`] change
+    /// for each removed entry, and returns how many entries were removed.
+    ///
+    /// Scoped variants (`Context`, `Subject`, `SubjectInContext`) use secondary
+    /// indices directly without materializing snapshots or cloning facets.
+    pub fn retract_scope(&mut self, scope: &SchemaWatchScope<Sc>) -> usize {
+        let ids: Vec<u64> = match scope {
+            WatchScope::All => {
+                let mut all: Vec<u64> = self.entries.keys().copied().collect();
+                all.sort_unstable();
+                all
+            }
+            WatchScope::Context(context) => self
+                .by_context
+                .get(context)
+                .map_or_else(Vec::new, |ids| ids.iter().copied().collect()),
+            WatchScope::Subject(subject) => self
+                .by_subject
+                .get(subject)
+                .map_or_else(Vec::new, |ids| ids.iter().copied().collect()),
+            WatchScope::SubjectInContext { subject, context } => {
+                let (Some(subject_ids), Some(context_ids)) =
+                    (self.by_subject.get(subject), self.by_context.get(context))
+                else {
+                    return 0;
+                };
+                let (smaller, larger) = if subject_ids.len() <= context_ids.len() {
+                    (subject_ids, context_ids)
+                } else {
+                    (context_ids, subject_ids)
+                };
+                smaller
+                    .iter()
+                    .copied()
+                    .filter(|id| larger.contains(id))
+                    .collect()
+            }
+        };
+
+        let count = ids.len();
+        for id in ids {
+            self.retract_entry_by_id(id);
+        }
+        count
+    }
+
+    /// Explicitly retracts all stored entries whose `(address, origin)` key
+    /// satisfies `predicate`, in deterministic entry insertion order, recording
+    /// a [`StoreChangeKind::Retracted`] change for each removed entry and
+    /// returning how many entries were removed.
+    ///
+    /// Evaluates `predicate` against borrowed entry keys before mutating the
+    /// store, avoiding snapshot/facet cloning and leaving store state untouched
+    /// if `predicate` panics. Useful for origin-disconnect teardown, composite
+    /// parent/subagent session teardown, and workspace-move cleanup.
+    pub fn retract_where<F>(&mut self, mut predicate: F) -> usize
+    where
+        F: FnMut(&SchemaEntryKey<Sc>) -> bool,
+    {
+        let mut ids: Vec<u64> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, entry)| predicate(&entry.key).then_some(id))
+            .collect();
+        ids.sort_unstable();
+
+        let count = ids.len();
+        for id in ids {
+            self.retract_entry_by_id(id);
+        }
+        count
+    }
+
+    fn retract_entry_by_id(&mut self, entry_id: u64) -> u64 {
         let removed = self.remove_entry_by_id(entry_id);
         self.next_sequence = self.next_sequence.saturating_add(1);
         let sequence = self.next_sequence;
@@ -1028,7 +1164,7 @@ where
             visibility_transition: None,
         });
         self.counters.retracted_entries = self.counters.retracted_entries.saturating_add(1);
-        Some(sequence)
+        sequence
     }
 
     /// Returns a materialized snapshot for one stored entry.
@@ -1422,6 +1558,115 @@ where
         .collect()
     }
 
+    /// Returns projected `(subject, context)` summaries for all entries
+    /// matching `scope` using the default subject projection policy.
+    ///
+    /// Summaries preserve deterministic first-encounter entry insertion order.
+    #[must_use]
+    pub fn subject_summaries_in_scope(
+        &self,
+        scope: &SchemaWatchScope<Sc>,
+    ) -> Vec<SubjectPresenceSummary<Sc>> {
+        self.subject_summaries_in_scope_with_policy(scope, &DefaultSubjectProjectionPolicy)
+    }
+
+    /// Returns projected `(subject, context)` summaries for all entries
+    /// matching `scope` using the provided subject projection policy.
+    ///
+    /// Summaries preserve deterministic first-encounter entry insertion order.
+    #[must_use]
+    pub fn subject_summaries_in_scope_with_policy<P>(
+        &self,
+        scope: &SchemaWatchScope<Sc>,
+        policy: &P,
+    ) -> Vec<SubjectPresenceSummary<Sc>>
+    where
+        P: SubjectProjectionPolicy<Sc>,
+    {
+        match scope {
+            WatchScope::All => {
+                let mut ids: Vec<u64> = self.entries.keys().copied().collect();
+                ids.sort_unstable();
+                group_snapshots_by_subject_and_context(self.materialize_sequenced_ids(ids))
+                    .into_iter()
+                    .map(|group| summarize_subject(group, policy))
+                    .collect()
+            }
+            WatchScope::Context(context) => {
+                self.subject_summaries_in_context_with_policy(context, policy)
+            }
+            WatchScope::Subject(subject) => {
+                self.subject_summaries_for_subject_with_policy(subject, policy)
+            }
+            WatchScope::SubjectInContext { subject, context } => self
+                .subject_summary_in_context_with_policy(subject, context, policy)
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Returns visible projected `(subject, context)` summaries for all
+    /// entries matching `scope` using the default subject projection policy.
+    ///
+    /// Summaries preserve deterministic first-encounter entry insertion order.
+    #[must_use]
+    pub fn subject_summaries_in_scope_visible<P>(
+        &self,
+        scope: &SchemaWatchScope<Sc>,
+        visibility: &P,
+    ) -> Vec<SubjectPresenceSummary<Sc>>
+    where
+        P: VisibilityPolicy<Sc>,
+    {
+        self.subject_summaries_in_scope_visible_with_policy(
+            scope,
+            visibility,
+            &DefaultSubjectProjectionPolicy,
+        )
+    }
+
+    /// Returns visible projected `(subject, context)` summaries for all
+    /// entries matching `scope` using the provided visibility and projection
+    /// policies.
+    ///
+    /// Summaries preserve deterministic first-encounter entry insertion order.
+    #[must_use]
+    pub fn subject_summaries_in_scope_visible_with_policy<VP, PP>(
+        &self,
+        scope: &SchemaWatchScope<Sc>,
+        visibility: &VP,
+        policy: &PP,
+    ) -> Vec<SubjectPresenceSummary<Sc>>
+    where
+        VP: VisibilityPolicy<Sc>,
+        PP: SubjectProjectionPolicy<Sc>,
+    {
+        match scope {
+            WatchScope::All => {
+                let mut ids: Vec<u64> = self.entries.keys().copied().collect();
+                ids.sort_unstable();
+                group_snapshots_by_subject_and_context(
+                    self.materialize_sequenced_ids_visible(ids, visibility),
+                )
+                .into_iter()
+                .map(|group| summarize_subject(group, policy))
+                .collect()
+            }
+            WatchScope::Context(context) => {
+                self.subject_summaries_in_context_visible_with_policy(context, visibility, policy)
+            }
+            WatchScope::Subject(subject) => {
+                self.subject_summaries_for_subject_visible_with_policy(subject, visibility, policy)
+            }
+            WatchScope::SubjectInContext { subject, context } => self
+                .subject_summary_in_context_visible_with_policy(
+                    subject, context, visibility, policy,
+                )
+                .into_iter()
+                .collect(),
+        }
+    }
+
     /// Removes all entries with `deadline <= now` in deterministic
     /// `(deadline, insertion_order)` order, appends a [`StoreChangeKind::Expired`]
     /// record for each removed entry, and returns how many were pruned.
@@ -1783,19 +2028,6 @@ where
     };
     if remove_key {
         index.remove(key);
-    }
-}
-
-fn change_address<Sc>(kind: &StoreChangeKind<Sc>) -> &SchemaAddress<Sc>
-where
-    Sc: PresenceSchema,
-{
-    match kind {
-        StoreChangeKind::Published(update) => &update.address,
-        StoreChangeKind::Expired(expired) => &expired.key.address,
-        StoreChangeKind::Retracted(retracted) => &retracted.key.address,
-        StoreChangeKind::Hidden(hidden) => &hidden.key.address,
-        StoreChangeKind::Revealed(snapshot) => &snapshot.address,
     }
 }
 
@@ -4655,5 +4887,325 @@ mod tests {
             .expect("reset cursor must observe next publication");
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].sequence, 2);
+    }
+
+    #[test]
+    fn store_change_accessors_report_address_origin_key_and_removal_across_all_variants() {
+        let mut store = InMemoryStore::<LabelSchema>::new();
+        let public_only =
+            by_visibility_label(|vis: &Visibility<&'static str>| matches!(vis, Visibility::Public));
+
+        let addr_a = PresenceAddress::new(1_u64, 10_u64, Some(100));
+        let addr_b = PresenceAddress::new(2_u64, 10_u64, Some(200));
+        let key_a = PresenceEntryKey::new(addr_a.clone(), 11);
+        let key_b = PresenceEntryKey::new(addr_b.clone(), 22);
+
+        // 1. Published (public)
+        let _ = store.publish(PresenceUpdate::new(
+            addr_a.clone(),
+            11,
+            Visibility::Public,
+            Timestamp::new(1),
+            Expiry::At(Timestamp::new(50)),
+        ));
+        // 2. Hidden (public -> private)
+        let _ = store.publish(PresenceUpdate::new(
+            addr_a.clone(),
+            11,
+            Visibility::Private,
+            Timestamp::new(2),
+            Expiry::At(Timestamp::new(50)),
+        ));
+        // 3. Revealed (private -> public)
+        let _ = store.publish(PresenceUpdate::new(
+            addr_a.clone(),
+            11,
+            Visibility::Public,
+            Timestamp::new(3),
+            Expiry::At(Timestamp::new(50)),
+        ));
+        // 4. Expired
+        assert_eq!(store.expire(Timestamp::new(50)), 1);
+
+        // 5. Published + 6. Retracted
+        let _ = store.publish(PresenceUpdate::new(
+            addr_b.clone(),
+            22,
+            Visibility::Public,
+            Timestamp::new(51),
+            Expiry::Never,
+        ));
+        assert!(store.retract(&key_b).is_some());
+
+        let changes = store
+            .changes_since_visible(0, &public_only)
+            .expect("all 6 changes should be retained");
+        assert_eq!(changes.len(), 6);
+
+        // Published
+        assert!(matches!(changes[0].kind, StoreChangeKind::Published(..)));
+        assert_eq!(changes[0].address(), &addr_a);
+        assert_eq!(changes[0].origin(), &11);
+        assert_eq!(changes[0].entry_key(), key_a);
+        assert!(!changes[0].is_removal());
+
+        // Hidden
+        assert!(matches!(changes[1].kind, StoreChangeKind::Hidden(..)));
+        assert_eq!(changes[1].address(), &addr_a);
+        assert_eq!(changes[1].origin(), &11);
+        assert_eq!(changes[1].entry_key(), key_a);
+        assert!(changes[1].is_removal());
+
+        // Revealed
+        assert!(matches!(changes[2].kind, StoreChangeKind::Revealed(..)));
+        assert_eq!(changes[2].address(), &addr_a);
+        assert_eq!(changes[2].origin(), &11);
+        assert_eq!(changes[2].entry_key(), key_a);
+        assert!(!changes[2].is_removal());
+
+        // Expired
+        assert!(matches!(changes[3].kind, StoreChangeKind::Expired(..)));
+        assert_eq!(changes[3].address(), &addr_a);
+        assert_eq!(changes[3].origin(), &11);
+        assert_eq!(changes[3].entry_key(), key_a);
+        assert!(changes[3].is_removal());
+
+        // Retracted
+        assert!(matches!(changes[5].kind, StoreChangeKind::Retracted(..)));
+        assert_eq!(changes[5].address(), &addr_b);
+        assert_eq!(changes[5].origin(), &22);
+        assert_eq!(changes[5].entry_key(), key_b);
+        assert!(changes[5].is_removal());
+    }
+
+    #[test]
+    fn key_conversions_contains_key_and_len_in_scope_avoid_snapshot_cloning() {
+        let mut store = InMemoryStore::<UnitSchema>::new();
+        let update_1 = PresenceUpdate::<UnitSchema>::new(
+            PresenceAddress::new(1_u64, 10_u64, Some(1)),
+            100,
+            Visibility::Public,
+            Timestamp::new(1),
+            Expiry::Never,
+        );
+        let update_2 = PresenceUpdate::<UnitSchema>::new(
+            PresenceAddress::new(1_u64, 10_u64, Some(2)),
+            100,
+            Visibility::Public,
+            Timestamp::new(2),
+            Expiry::Never,
+        );
+        let update_3 = PresenceUpdate::<UnitSchema>::new(
+            PresenceAddress::new(2_u64, 20_u64, None),
+            200,
+            Visibility::Public,
+            Timestamp::new(3),
+            Expiry::Never,
+        );
+        let key_1 = PresenceEntryKey::from(&update_1);
+        let key_3 = PresenceEntryKey::from(&update_3);
+        assert!(!store.contains_key(&key_1));
+
+        let _ = store.publish(update_1);
+        let _ = store.publish(update_2);
+        let _ = store.publish(update_3);
+
+        let snap_1 = store.snapshot(&key_1).expect("entry 1 should exist");
+        assert_eq!(PresenceEntryKey::from(&snap_1), key_1);
+        assert!(store.contains_key(&key_1));
+        assert!(store.contains_key(&key_3));
+
+        assert_eq!(store.len_in_scope(&WatchScope::All), 3);
+        assert_eq!(store.len_in_scope(&WatchScope::Context(10)), 2);
+        assert_eq!(store.len_in_scope(&WatchScope::Context(20)), 1);
+        assert_eq!(store.len_in_scope(&WatchScope::Context(99)), 0);
+        assert_eq!(store.len_in_scope(&WatchScope::Subject(1)), 2);
+        assert_eq!(
+            store.len_in_scope(&WatchScope::SubjectInContext {
+                subject: 1,
+                context: 10
+            }),
+            2
+        );
+        assert_eq!(
+            store.len_in_scope(&WatchScope::SubjectInContext {
+                subject: 1,
+                context: 20
+            }),
+            0
+        );
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn retract_where_panic_leaves_store_entries_and_counters_untouched() {
+        extern crate std;
+
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut store = InMemoryStore::<UnitSchema>::new();
+        for (subject, origin) in [(1_u64, 100_u64), (2, 100), (3, 200)] {
+            let _ = store.publish(
+                PresenceUpdate::new(
+                    PresenceAddress::new(subject, 10, Some(subject)),
+                    origin,
+                    Visibility::Public,
+                    Timestamp::new(subject * 10),
+                    Expiry::At(Timestamp::new(subject * 100)),
+                )
+                .set_activity(Activity::Editing),
+            );
+        }
+
+        let stats_before = store.stats();
+        let snapshots_before = store.snapshots_in_context(&10);
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = store.retract_where(|key| {
+                assert_ne!(key.address.subject, 2, "simulated predicate panic");
+                true
+            });
+        }));
+        assert!(panicked.is_err(), "predicate should have panicked");
+
+        assert_eq!(store.stats(), stats_before);
+        assert_eq!(store.len(), 3);
+        assert_eq!(store.snapshots_in_context(&10), snapshots_before);
+        assert_eq!(store.last_sequence(), 3);
+        assert_eq!(store.next_expiry(), Some(Timestamp::new(100)));
+    }
+
+    #[test]
+    fn retract_scope_and_retract_where_emit_deterministic_retractions() {
+        let mut store = InMemoryStore::<UnitSchema>::new();
+        for (subject, context, resource, origin) in [
+            (1_u64, 10_u64, None, 100_u64),
+            (1, 10, Some(1), 100),
+            (1, 20, Some(2), 100),
+            (2, 10, None, 200),
+            (2, 20, Some(3), 200),
+            (3, 20, None, 100),
+        ] {
+            let _ = store.publish(PresenceUpdate::new(
+                PresenceAddress::new(subject, context, resource),
+                origin,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::Never,
+            ));
+        }
+        assert_eq!(store.len(), 6);
+        assert_eq!(store.last_sequence(), 6);
+
+        // Retract subject 1 in context 10 (2 entries: None and Some(1)).
+        assert_eq!(
+            store.retract_scope(&WatchScope::SubjectInContext {
+                subject: 1,
+                context: 10
+            }),
+            2
+        );
+        assert_eq!(store.len(), 4);
+        assert_eq!(store.stats().retracted_entries, 2);
+
+        // Retract all remaining entries from origin 100 via `retract_where`
+        // (subject 1 ctx 20, subject 3 ctx 20) in deterministic insertion order.
+        let before_where = store.last_sequence();
+        assert_eq!(store.retract_where(|key| key.origin == 100), 2);
+        assert_eq!(store.len(), 2);
+        let where_changes = store
+            .changes_since(before_where)
+            .expect("retraction changes should be retained");
+        assert_eq!(where_changes.len(), 2);
+        assert!(where_changes.iter().all(StoreChange::is_removal));
+        assert_eq!(where_changes[0].address().subject, 1);
+        assert_eq!(where_changes[1].address().subject, 3);
+
+        // Retract remaining entries in context 10 (subject 2 ctx 10).
+        assert_eq!(store.retract_scope(&WatchScope::Context(10)), 1);
+        assert_eq!(store.len(), 1);
+
+        // Retract everything left via WatchScope::All.
+        assert_eq!(store.retract_scope(&WatchScope::All), 1);
+        assert!(store.is_empty());
+        assert_eq!(store.stats().retracted_entries, 6);
+    }
+
+    #[test]
+    fn subject_summaries_in_scope_groups_deterministically_across_all_scopes() {
+        let mut store = InMemoryStore::<LabelSchema>::new();
+        let public_only =
+            by_visibility_label(|vis: &Visibility<&'static str>| matches!(vis, Visibility::Public));
+
+        // Subject 1 in ctx 10 (two resources: public Observing + private Editing)
+        let _ = store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new(1_u64, 10_u64, Some(1)),
+                100,
+                Visibility::Public,
+                Timestamp::new(1),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Observing),
+        );
+        let _ = store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new(1_u64, 10_u64, Some(2)),
+                100,
+                Visibility::Private,
+                Timestamp::new(2),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Editing),
+        );
+        // Subject 2 in ctx 20 (public Acting)
+        let _ = store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new(2_u64, 20_u64, Some(3)),
+                200,
+                Visibility::Public,
+                Timestamp::new(3),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Acting),
+        );
+        // Subject 1 in ctx 20 (public Navigating)
+        let _ = store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new(1_u64, 20_u64, Some(4)),
+                100,
+                Visibility::Public,
+                Timestamp::new(4),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Navigating),
+        );
+
+        let all = store.subject_summaries_in_scope(&WatchScope::All);
+        assert_eq!(all.len(), 3);
+        // First-encounter order: (1, 10), (2, 20), (1, 20)
+        assert_eq!((all[0].subject, all[0].context), (1, 10));
+        assert_eq!(all[0].activity, Some(Activity::Editing));
+        assert_eq!(all[0].resources.len(), 2);
+        assert_eq!((all[1].subject, all[1].context), (2, 20));
+        assert_eq!((all[2].subject, all[2].context), (1, 20));
+
+        // Visible projection hides private Editing resource for (1, 10)
+        let all_visible = store.subject_summaries_in_scope_visible(&WatchScope::All, &public_only);
+        assert_eq!(all_visible.len(), 3);
+        assert_eq!(all_visible[0].activity, Some(Activity::Observing));
+        assert_eq!(all_visible[0].resources.len(), 1);
+
+        // Narrower scopes delegate cleanly
+        let ctx_20 = store.subject_summaries_in_scope(&WatchScope::Context(20));
+        assert_eq!(ctx_20.len(), 2);
+        let subj_1 = store.subject_summaries_in_scope(&WatchScope::Subject(1));
+        assert_eq!(subj_1.len(), 2);
+        let exact = store.subject_summaries_in_scope(&WatchScope::SubjectInContext {
+            subject: 1,
+            context: 10,
+        });
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].activity, Some(Activity::Editing));
     }
 }

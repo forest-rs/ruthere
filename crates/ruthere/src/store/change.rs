@@ -4,9 +4,9 @@
 use core::fmt::{self, Debug};
 use core::marker::PhantomData;
 
-use ruthere_core::{PresenceSchema, PresenceSnapshot, PresenceUpdate, Visibility};
+use ruthere_core::{PresenceSchema, PresenceSnapshot, PresenceUpdate, SchemaAddress, Visibility};
 
-use crate::SchemaEntryKey;
+use crate::{PresenceEntryKey, SchemaEntryKey};
 
 /// A retained store change with a store-assigned monotonic sequence.
 ///
@@ -21,6 +21,37 @@ where
     pub sequence: u64,
     /// The kind of retained store change.
     pub kind: StoreChangeKind<Sc>,
+}
+
+impl<Sc> StoreChange<Sc>
+where
+    Sc: PresenceSchema,
+{
+    /// Returns the addressed presence scope affected by this change.
+    #[must_use]
+    pub const fn address(&self) -> &SchemaAddress<Sc> {
+        self.kind.address()
+    }
+
+    /// Returns the asserting origin affected by this change.
+    #[must_use]
+    pub const fn origin(&self) -> &Sc::Origin {
+        self.kind.origin()
+    }
+
+    /// Returns the full `(address, origin)` entry key affected by this change.
+    #[must_use]
+    pub fn entry_key(&self) -> SchemaEntryKey<Sc> {
+        self.kind.entry_key()
+    }
+
+    /// Returns `true` when this change removes an entry from the observer's
+    /// live view ([`StoreChangeKind::Expired`], [`StoreChangeKind::Retracted`],
+    /// or [`StoreChangeKind::Hidden`]).
+    #[must_use]
+    pub const fn is_removal(&self) -> bool {
+        self.kind.is_removal()
+    }
 }
 
 impl<Sc> Clone for StoreChange<Sc>
@@ -100,6 +131,61 @@ where
     /// facets asserted before or while it was hidden—even when the widening
     /// update itself carried no facet changes.
     Revealed(PresenceSnapshot<Sc>),
+}
+
+impl<Sc> StoreChangeKind<Sc>
+where
+    Sc: PresenceSchema,
+{
+    /// Returns the addressed presence scope affected by this change.
+    #[must_use]
+    pub const fn address(&self) -> &SchemaAddress<Sc> {
+        match self {
+            Self::Published(update) => &update.address,
+            Self::Expired(expired) => &expired.key.address,
+            Self::Retracted(retracted) => &retracted.key.address,
+            Self::Hidden(hidden) => &hidden.key.address,
+            Self::Revealed(snapshot) => &snapshot.address,
+        }
+    }
+
+    /// Returns the asserting origin affected by this change.
+    #[must_use]
+    pub const fn origin(&self) -> &Sc::Origin {
+        match self {
+            Self::Published(update) => &update.origin,
+            Self::Expired(expired) => &expired.key.origin,
+            Self::Retracted(retracted) => &retracted.key.origin,
+            Self::Hidden(hidden) => &hidden.key.origin,
+            Self::Revealed(snapshot) => &snapshot.origin,
+        }
+    }
+
+    /// Returns the full `(address, origin)` entry key affected by this change.
+    #[must_use]
+    pub fn entry_key(&self) -> SchemaEntryKey<Sc> {
+        match self {
+            Self::Published(update) => {
+                PresenceEntryKey::new(update.address.clone(), update.origin.clone())
+            }
+            Self::Expired(expired) => expired.key.clone(),
+            Self::Retracted(retracted) => retracted.key.clone(),
+            Self::Hidden(hidden) => hidden.key.clone(),
+            Self::Revealed(snapshot) => {
+                PresenceEntryKey::new(snapshot.address.clone(), snapshot.origin.clone())
+            }
+        }
+    }
+
+    /// Returns `true` when this change removes an entry from the observer's
+    /// live view ([`Self::Expired`], [`Self::Retracted`], or [`Self::Hidden`]).
+    #[must_use]
+    pub const fn is_removal(&self) -> bool {
+        matches!(
+            self,
+            Self::Expired(..) | Self::Retracted(..) | Self::Hidden(..)
+        )
+    }
 }
 
 impl<Sc> Clone for StoreChangeKind<Sc>

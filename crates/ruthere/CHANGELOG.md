@@ -12,6 +12,17 @@ The latest release notes for `ruthere` are for [0.1.0](#010-2026-12-15).
 
 ## [Unreleased]
 
+### Added
+
+- Add bulk retraction (`retract_scope` and panic-safe `retract_where`),
+  zero-clone `contains_key` and `len_in_scope`, and scoped subject summaries
+  (`subject_summaries_in_scope*`) on `InMemoryStore` (with `contains_key`,
+  `len_in_scope`, `retract_scope` and `retract_where` forwarded on
+  `PresenceServer`).
+- Add `address`, `origin`, `entry_key` and `is_removal` accessors on
+  `StoreChange` and `StoreChangeKind`, plus `From<&PresenceSnapshot>` and
+  `From<&PresenceUpdate>` conversions for `PresenceEntryKey`.
+
 ## [0.1.0][] (2026-12-15)
 
 This release has an [MSRV][] of 1.88.

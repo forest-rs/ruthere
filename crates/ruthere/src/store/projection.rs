@@ -399,6 +399,32 @@ where
     groups
 }
 
+pub(crate) fn group_snapshots_by_subject_and_context<Sc>(
+    snapshots: Vec<SequencedSnapshot<Sc>>,
+) -> Vec<SubjectProjectionAccumulator<Sc>>
+where
+    Sc: PresenceSchema,
+{
+    let mut index_by_pair: HashMap<(Sc::Subject, Sc::Context), usize> = HashMap::new();
+    let mut groups: Vec<SubjectProjectionAccumulator<Sc>> = Vec::new();
+
+    for entry in snapshots {
+        let pair = (
+            entry.snapshot.address.subject.clone(),
+            entry.snapshot.address.context.clone(),
+        );
+        if let Some(&index) = index_by_pair.get(&pair) {
+            groups[index].push(entry);
+        } else {
+            let index = groups.len();
+            index_by_pair.insert(pair, index);
+            groups.push(SubjectProjectionAccumulator::new(entry));
+        }
+    }
+
+    groups
+}
+
 pub(crate) fn summarize_subject<Sc, P>(
     accumulator: SubjectProjectionAccumulator<Sc>,
     policy: &P,

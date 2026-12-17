@@ -12,6 +12,13 @@ The latest release notes for `ruthere_core` are for [0.1.0](#010-2026-12-15).
 
 ## [Unreleased]
 
+### Added
+
+- Add `PresenceSnapshot::extension_facet` to look up a custom extension facet
+  by kind alongside `availability`, `activity` and `last_seen`.
+- Add `const fn PresenceSnapshot::is_expired_by` and make
+  `Expiry::is_expired_by` a `const fn`.
+
 ## [0.1.0][] (2026-12-15)
 
 This release has an [MSRV][] of 1.88.
