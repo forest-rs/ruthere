@@ -464,6 +464,106 @@ fn delayed_baseline_cannot_roll_back_synced_replica_or_reapply_after_invalidatio
 }
 
 #[test]
+fn borrowed_baseline_matches_canonical_order_and_clones_visible_facets_once() {
+    #[derive(Debug, PartialEq)]
+    struct Tracked(u8, Rc<Cell<usize>>);
+
+    impl Clone for Tracked {
+        fn clone(&self) -> Self {
+            self.1.set(self.1.get() + 1);
+            Self(self.0, Rc::clone(&self.1))
+        }
+    }
+
+    impl ExtensionFacet for Tracked {
+        type Kind = u8;
+
+        fn kind(&self) -> u8 {
+            self.0
+        }
+    }
+
+    type TrackedSchema = Schema<u64, u64, u64, u64, (), Tracked>;
+    let mut host = WatchHost::<TrackedSchema>::new(7, ClockDomain::Logical);
+    let clones = Rc::new(Cell::new(0));
+    for (subject, room, visibility) in [
+        (1, 9, Visibility::Private),
+        (2, 9, Visibility::Public),
+        (3, 8, Visibility::Public),
+        (4, 9, Visibility::Public),
+        (5, 9, Visibility::Public),
+    ] {
+        let _ = host.receive(
+            PresenceUpdate::new(
+                PresenceAddress::new(subject, room, Some(1)),
+                2,
+                visibility,
+                Timestamp::new(10),
+                Expiry::At(Timestamp::new(100)),
+            )
+            .set_extension(Tracked(2, Rc::clone(&clones)))
+            .set_activity(Activity::Editing)
+            .set_extension(Tracked(1, Rc::clone(&clones)))
+            .set_last_seen(Timestamp::new(8))
+            .set_availability(Availability::Busy),
+        );
+    }
+
+    let scope = WatchScope::Context(9);
+    let public = by_visibility_label(|v: &Visibility<()>| matches!(v, Visibility::Public));
+    let expected = crate::v1::WireBaseline::from_canonical(
+        3,
+        host.position_for(&1, &scope),
+        host.clock_domain(),
+        &host
+            .server()
+            .store()
+            .snapshots_in_scope_visible(&scope, &public),
+    );
+    clones.set(0);
+    let baseline = host.baseline(3, &scope, &1, &public).unwrap();
+    assert_eq!(clones.get(), 6);
+    assert_eq!(baseline, expected);
+
+    // Reject before copying the second visible entry or inspecting the third.
+    let host = host.with_limits(WireLimits {
+        max_snapshots_per_baseline: 1,
+        ..WireLimits::default()
+    });
+    let inspected = Cell::new(0);
+    let counting_public = by_visibility_label(|v: &Visibility<()>| {
+        inspected.set(inspected.get() + 1);
+        matches!(v, Visibility::Public)
+    });
+    clones.set(0);
+    assert_eq!(
+        host.baseline(3, &scope, &1, &counting_public),
+        Err(WireError::LimitExceeded {
+            kind: WireLimitKind::SnapshotsPerBaseline,
+            actual: 2,
+            max: 1,
+        })
+    );
+    assert_eq!(inspected.get(), 3);
+    assert_eq!(clones.get(), 2);
+
+    let host = host.with_limits(WireLimits {
+        max_facets_per_snapshot: 4,
+        ..WireLimits::default()
+    });
+    clones.set(0);
+    assert_eq!(
+        host.baseline(3, &scope, &1, &public),
+        Err(WireError::LimitExceeded {
+            kind: WireLimitKind::FacetsPerSnapshot,
+            actual: 5,
+            max: 4,
+        })
+    );
+    assert_eq!(clones.get(), 0);
+}
+
+#[test]
 fn host_enforces_nested_wire_limits_on_outbound_deltas_and_baselines() {
     let limits = WireLimits::default(); // max_changes_per_update = 64, max_facets_per_snapshot = 64
     let mut host = WatchHost::<IndexedSchema>::new(1, ClockDomain::Logical).with_limits(limits);
