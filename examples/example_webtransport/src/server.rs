@@ -933,10 +933,10 @@ fn expire_and_sync_admission_locked(inner: &mut HubInner, now: Timestamp) -> usi
     let seq_before = inner.host.server().last_sequence();
     let expired = inner.host.expire(now);
     if expired > 0
-        && let Ok(changes) = inner.host.server().store().changes_since(seq_before)
+        && let Ok(changes) = inner.host.server().store().iter_changes_since(seq_before)
     {
         for change in changes {
-            if let StoreChangeKind::Expired(exp) = change.kind {
+            if let StoreChangeKind::Expired(exp) = &change.kind {
                 inner.admission.remove(&exp.key);
             }
         }
@@ -945,12 +945,8 @@ fn expire_and_sync_admission_locked(inner: &mut HubInner, now: Timestamp) -> usi
 }
 
 fn enforce_retained_window_locked(inner: &mut HubInner, max_retained: Option<u64>) {
-    let Some(window) = max_retained else {
-        return;
-    };
-    let last_seq = inner.host.server().last_sequence();
-    if last_seq > window {
-        let _ = inner.host.compact_changes_through(last_seq - window);
+    if let Some(window) = max_retained {
+        inner.host.compact_to_latest(window);
     }
 }
 

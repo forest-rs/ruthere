@@ -486,8 +486,7 @@ fn main() {
     // -------------------------------------------------------------------------
     // 4. Handoff (alpha -> delta) & Orphaned Work (gamma lease expired at t=140)
     // -------------------------------------------------------------------------
-    let alpha_101_key =
-        PresenceEntryKey::new(alpha_task_101.address().clone(), *alpha_task_101.origin());
+    let alpha_101_key = PresenceEntryKey::from(&alpha_task_101);
     let _ = server.retract(&alpha_101_key);
 
     let delta_task_101 = PresenceBeacon::<FleetSchema>::new(
@@ -1357,8 +1356,7 @@ mod tests {
         ]);
 
         // Hand off task_1 from alpha to delta; alpha retracts its worker entry.
-        let alpha_key =
-            PresenceEntryKey::new(alpha_beacon.address().clone(), *alpha_beacon.origin());
+        let alpha_key = PresenceEntryKey::from(&alpha_beacon);
         assert!(
             server.retract(&alpha_key).is_some(),
             "alpha should retract cleanly"

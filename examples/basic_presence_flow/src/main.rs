@@ -140,10 +140,7 @@ fn main() {
         "no retained changes visible to public-only viewers",
     );
 
-    let browser_key = PresenceEntryKey::new(
-        alice_browser.address().clone(),
-        alice_browser.origin().clone(),
-    );
+    let browser_key = PresenceEntryKey::from(&alice_browser);
     let browser_snapshot = store
         .snapshot(&browser_key)
         .expect("browser entry should be present after publish");

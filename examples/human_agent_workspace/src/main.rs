@@ -442,12 +442,8 @@ fn main() {
             .set_activity(Activity::Idle)
             .set_extension(WorkspaceFacet::Attention(AttentionState::Done)),
     );
-    let deploy_self_key =
-        PresenceEntryKey::new(deploy_self.address().clone(), *deploy_self.origin());
-    let deploy_sup_key = PresenceEntryKey::new(
-        deploy_supervisor.address().clone(),
-        *deploy_supervisor.origin(),
-    );
+    let deploy_self_key = PresenceEntryKey::from(&deploy_self);
+    let deploy_sup_key = PresenceEntryKey::from(&deploy_supervisor);
     let _ = server.retract(&deploy_self_key);
     let _ = server.retract(&deploy_sup_key);
 
@@ -859,7 +855,7 @@ mod tests {
             "heartbeat should coalesce without advancing sequence"
         );
 
-        let key = PresenceEntryKey::new(beacon.address().clone(), *beacon.origin());
+        let key = PresenceEntryKey::from(&beacon);
         let snap = server
             .store()
             .snapshot(&key)
