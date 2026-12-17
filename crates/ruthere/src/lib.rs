@@ -125,9 +125,9 @@ pub mod store;
 
 pub use server::{PresenceIngress, PresenceServer, PresenceWatch};
 pub use store::{
-    DefaultSubjectProjectionPolicy, InMemoryStore, LabelVisibilityPolicy, PresenceEntryKey,
-    PublishOutcome, RetainedChanges, RetainedGap, RetainedResult, RetainedStatus, SchemaEntryKey,
-    SchemaWatchScope, StoreChange, StoreChangeKind, StoreExpired, StoreHidden, StoreRetracted,
-    StoreStats, SubjectPresenceSummary, SubjectProjectionPolicy, VisibilityContext,
+    DefaultSubjectProjectionPolicy, EntryView, InMemoryStore, LabelVisibilityPolicy,
+    PresenceEntryKey, PublishOutcome, RetainedChanges, RetainedGap, RetainedResult, RetainedStatus,
+    SchemaEntryKey, SchemaWatchScope, StoreChange, StoreChangeKind, StoreExpired, StoreHidden,
+    StoreRetracted, StoreStats, SubjectPresenceSummary, SubjectProjectionPolicy, VisibilityContext,
     VisibilityPolicy, WatchScope, WatcherCursor, by_visibility_label,
 };
