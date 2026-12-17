@@ -1,6 +1,7 @@
 // Copyright 2026 the ruthere Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use alloc::vec::Vec;
 use core::fmt::{self, Debug};
 use core::hash::{BuildHasher, Hash, Hasher};
 
@@ -15,8 +16,8 @@ use ruthere_core::{
 };
 
 use crate::v1::{
-    ResyncReason, ViewToken, WatchPosition, WireBaseline, WireDeltaBatch, WireWatchEvent,
-    WireWatchRequest,
+    ResyncReason, ViewToken, WatchPosition, WireBaseline, WireDeltaBatch, WireSnapshot,
+    WireWatchEvent, WireWatchRequest,
 };
 use crate::{ClockDomain, WireError, WireLimitKind, WireLimits};
 
@@ -334,6 +335,10 @@ where
     /// never produces a baseline that a replica with identical limits would
     /// reject. Callers that want elapsed leases removed before baseline
     /// capture should run [`Self::expire`] with their server clock first.
+    ///
+    /// Only visible entries count toward the limits. Construction stops at the
+    /// first excess entry, so a baseline count error reports the number seen
+    /// up to that point, which may be smaller than the full visible population.
     pub fn baseline<V, P>(
         &self,
         generation: u64,
@@ -346,12 +351,26 @@ where
         P: VisibilityPolicy<Sc>,
     {
         let position = self.position_for(observer_view, scope);
-        let snapshots = self
+        let mut snapshots = Vec::new();
+        for entry in self
             .server
             .store()
-            .snapshots_in_scope_visible(scope, visibility);
-        let baseline =
-            WireBaseline::from_canonical(generation, position, self.clock_domain, &snapshots);
+            .entries_in_scope_visible(scope, visibility)
+        {
+            self.limits.check(
+                WireLimitKind::SnapshotsPerBaseline,
+                snapshots.len() + 1,
+                self.limits.max_snapshots_per_baseline,
+            )?;
+            self.limits.check(
+                WireLimitKind::FacetsPerSnapshot,
+                entry.facet_count(),
+                self.limits.max_facets_per_snapshot,
+            )?;
+            snapshots.push(WireSnapshot::from_entry(entry));
+        }
+        let baseline = WireBaseline::new(generation, position, self.clock_domain, snapshots);
+        // Preserve duplicate-key and duplicate-facet checks for outbound data.
         baseline.validate(&self.limits)?;
         Ok(baseline)
     }

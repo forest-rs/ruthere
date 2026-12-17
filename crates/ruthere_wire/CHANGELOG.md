@@ -25,6 +25,10 @@ The latest release notes for `ruthere_wire` are for [0.1.0](#010-2026-12-15).
 
 ### Changed
 
+- Build watch baselines directly from visible entries. The wire format is
+  unchanged. On oversized baselines, `LimitExceeded.actual` now counts visible
+  entries through the first excess entry. Callers needing the full count can
+  use `entries_in_scope_visible(...).count()`.
 - Inspect existing entries via borrowed `EntryView` inside
   `WatchHost::try_receive` instead of cloning full snapshots during admission
   checks.

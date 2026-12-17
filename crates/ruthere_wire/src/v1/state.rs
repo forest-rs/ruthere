@@ -7,7 +7,7 @@ use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 
 use hashbrown::HashSet;
-use ruthere::SubjectPresenceSummary;
+use ruthere::{EntryView, SubjectPresenceSummary};
 use ruthere_core::{
     Activity, Availability, BuiltinFacet, Expiry, ExtensionFacet, FacetChange, PresenceAddress,
     PresenceFacet, PresenceFacetKind, PresenceSchema, PresenceSnapshot, PresenceUpdate, Timestamp,
@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::v1::core::tagged_optional_resource;
 use crate::v1::{
-    WireActivity, WireAddress, WireAvailability, WireExpiry, WireFacet, WireFacetChange,
-    WireSchemaAddress, WireTimestamp, WireVisibility,
+    WireActivity, WireAddress, WireAvailability, WireBuiltinFacet, WireExpiry, WireFacet,
+    WireFacetChange, WireSchemaAddress, WireTimestamp, WireVisibility,
 };
 use crate::{WireError, WireExtension, WireLimitKind, WireLimits};
 
@@ -269,6 +269,31 @@ where
                 .collect(),
             schema: PhantomData,
         }
+    }
+
+    /// Builds a wire snapshot directly in the store's canonical facet order.
+    pub(crate) fn from_entry(entry: EntryView<'_, Sc>) -> Self {
+        let mut facets = Vec::with_capacity(entry.facet_count());
+        if let Some(value) = entry.availability() {
+            facets.push(WireFacet::Builtin(WireBuiltinFacet::Availability(
+                value.into(),
+            )));
+        }
+        if let Some(value) = entry.activity() {
+            facets.push(WireFacet::Builtin(WireBuiltinFacet::Activity(value.into())));
+        }
+        if let Some(value) = entry.last_seen() {
+            facets.push(WireFacet::Builtin(WireBuiltinFacet::LastSeen(value.into())));
+        }
+        facets.extend(entry.extension_facets().cloned().map(WireFacet::Extension));
+        Self::new(
+            WireAddress::from_canonical(entry.address()),
+            entry.origin().clone(),
+            WireVisibility::from_canonical(entry.visibility()),
+            entry.observed_at().into(),
+            entry.expiry().into(),
+            facets,
+        )
     }
 
     /// Validates this wire snapshot against `limits` (including facet-kind
