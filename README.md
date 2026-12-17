@@ -116,8 +116,12 @@ cargo run -p lan_presence              # Optional mDNS/DNS-SD discovery + CLI (d
 - Expiry is executed explicitly when the caller runs `expire(now)` (scheduled
   via `next_expiry()`), never implicitly on read. Remote replicas rely on
   server-authoritative `Expired` events rather than local TTL timers.
-- Retained-log compaction can create gaps. A stale watcher must rebuild from
-  current materialized state before continuing incremental polling.
+- History grows until you compact it. After processing a batch, call
+  `compact_to_latest(n)` to keep a retry window or `discard_changes()` if
+  readers only use snapshots. Watchers behind the retained floor must rebuild
+  from a fresh baseline.
+- `iter_changes_since(sequence)` borrows unfiltered records for trusted local
+  processing. Use visibility-aware polling when serving an observer.
 
 ## MSRV & License
 

@@ -20,6 +20,8 @@ The latest release notes for `ruthere_wire` are for [0.1.0](#010-2026-12-15).
   `apply_event` or `step`.
 - Add `RemoteReplica::contains_key` and forward `retract_scope`,
   `retract_origin` and `retract_where` on `WatchHost`.
+- Forward `compact_to_latest` and `discard_changes` on `WatchHost` for explicit
+  history management after delivery.
 
 ### Changed
 

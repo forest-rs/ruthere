@@ -212,6 +212,18 @@ where
         self.store.compact_changes_through(through)
     }
 
+    /// Keeps at most the latest `keep` changes and returns the number removed.
+    /// Call after delivery. This trims history once and preserves live entries.
+    pub fn compact_to_latest(&mut self, keep: u64) -> usize {
+        self.store.compact_to_latest(keep)
+    }
+
+    /// Discards current history and returns the number removed. Existing
+    /// cursors behind the sequence tail will need a new baseline.
+    pub fn discard_changes(&mut self) -> usize {
+        self.store.discard_changes()
+    }
+
     /// Returns a watcher cursor that starts at the current retained-log floor.
     #[must_use]
     pub const fn watcher_cursor(&self) -> WatcherCursor {

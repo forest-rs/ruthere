@@ -52,9 +52,9 @@
 //!    [`InMemoryStore::snapshots_in_scope_visible`] and reset the cursor to
 //!    [`InMemoryStore::last_sequence`].
 //! 5. **Drive expiry & compaction:** schedule [`InMemoryStore::expire`] from
-//!    [`InMemoryStore::next_expiry`], bound log memory with
-//!    [`InMemoryStore::compact_changes_through`], and monitor live gauges via
-//!    [`InMemoryStore::stats`].
+//!    [`InMemoryStore::next_expiry`]. After processing a batch, trim history
+//!    with [`InMemoryStore::compact_to_latest`] or [`InMemoryStore::discard_changes`].
+//!    Monitor live gauges via [`InMemoryStore::stats`].
 //!
 //! # Example
 //!
@@ -108,6 +108,12 @@
 //!     PublishOutcome::Refreshed
 //! );
 //! assert_eq!(store.next_expiry(), Some(Timestamp::new(180)));
+//!
+//! // Inspect the local log before dropping history. The live entry survives.
+//! let first = store.iter_changes_since(0).unwrap().next().unwrap();
+//! assert_eq!(first.address(), beacon.address());
+//! assert_eq!(store.discard_changes(), 1);
+//! assert!(store.contains_key(&ruthere::PresenceEntryKey::from(&beacon)));
 //! ```
 
 extern crate alloc;

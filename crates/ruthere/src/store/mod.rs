@@ -36,8 +36,8 @@ use projection::{
 pub use retained::{RetainedGap, RetainedResult, RetainedStatus};
 use ruthere_core::{
     Activity, Availability, BuiltinFacet, BuiltinFacetKind, Expiry, ExtensionFacet, FacetChange,
-    PresenceAddress, PresenceFacet, PresenceFacetKind, PresenceSchema, PresenceSnapshot,
-    PresenceUpdate, SchemaAddress, Timestamp, Visibility,
+    PresenceAddress, PresenceBeacon, PresenceFacet, PresenceFacetKind, PresenceSchema,
+    PresenceSnapshot, PresenceUpdate, SchemaAddress, Timestamp, Visibility,
 };
 pub use scope::{SchemaWatchScope, WatchScope};
 pub use stats::StoreStats;
@@ -105,8 +105,9 @@ impl PublishOutcome {
 ///
 /// `InMemoryStore` stores state per addressed scope and origin so concurrent
 /// publishers (such as a client and an independent supervisor) never overwrite
-/// one another. Construct a key with [`Self::new`] (or [`SchemaEntryKey`]) to
-/// pass into [`InMemoryStore::snapshot`], [`InMemoryStore::snapshot_visible`],
+/// one another. Construct a key with [`Self::new`] or convert a borrowed
+/// [`PresenceBeacon`], [`PresenceUpdate`], or [`PresenceSnapshot`] via [`From`].
+/// Pass it to [`InMemoryStore::snapshot`], [`InMemoryStore::snapshot_visible`],
 /// or [`InMemoryStore::retract`]. Entry keys are also carried on
 /// [`StoreExpired::key`], [`StoreRetracted::key`], and [`StoreHidden::key`].
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -122,6 +123,16 @@ impl<S, C, R, I> PresenceEntryKey<S, C, R, I> {
     #[must_use]
     pub const fn new(address: PresenceAddress<S, C, R>, origin: I) -> Self {
         Self { address, origin }
+    }
+}
+
+impl<Sc> From<&PresenceBeacon<Sc>>
+    for PresenceEntryKey<Sc::Subject, Sc::Context, Sc::Resource, Sc::Origin>
+where
+    Sc: PresenceSchema,
+{
+    fn from(beacon: &PresenceBeacon<Sc>) -> Self {
+        Self::new(beacon.address().clone(), beacon.origin().clone())
     }
 }
 
@@ -693,8 +704,9 @@ struct StoreCounters {
 ///
 /// - **Writes & lifecycle:** [`Self::publish`], [`Self::retract`],
 ///   [`Self::retract_scope`], [`Self::retract_origin`], [`Self::retract_where`],
-///   [`Self::next_expiry`], [`Self::expire`], and
-///   [`Self::compact_changes_through`].
+///   [`Self::next_expiry`], [`Self::expire`],
+///   [`Self::compact_changes_through`], [`Self::compact_to_latest`], and
+///   [`Self::discard_changes`].
 /// - **Zero-allocation borrowed views:** [`Self::entry`],
 ///   [`Self::entry_visible`], [`Self::entries_in_scope`],
 ///   [`Self::entries_in_scope_visible`], [`Self::entries_for_origin`],
@@ -709,7 +721,7 @@ struct StoreCounters {
 ///   [`Self::subject_summaries_for_subject`],
 ///   [`Self::subject_summaries_in_scope`], plus `*_visible` and
 ///   `*_with_policy` variants.
-/// - **Retained change log:** [`Self::changes_since`],
+/// - **Retained change log:** [`Self::iter_changes_since`], [`Self::changes_since`],
 ///   [`Self::changes_since_visible_scoped`],
 ///   [`Self::changes_since_visible_scoped_bounded`], and status probes (usually
 ///   driven via [`WatcherCursor`]).
@@ -948,6 +960,24 @@ where
         removed
     }
 
+    /// Keeps at most the latest `keep` changes and returns the number removed.
+    ///
+    /// Call after processing the current batch. This trims history once without
+    /// changing live entries or setting a limit on subsequent writes. Cursors
+    /// below the new floor receive [`RetainedGap`]. A zero window is equivalent
+    /// to [`Self::discard_changes`].
+    pub fn compact_to_latest(&mut self, keep: u64) -> usize {
+        self.compact_changes_through(self.last_sequence().saturating_sub(keep))
+    }
+
+    /// Discards all currently retained changes and returns the number removed.
+    ///
+    /// Snapshot-only consumers can call this after each batch. Live entries and
+    /// sequence numbers are preserved. The retained floor advances to the tail.
+    pub fn discard_changes(&mut self) -> usize {
+        self.compact_changes_through(self.last_sequence())
+    }
+
     /// Returns the retained-log status for `changes_since(sequence)`.
     #[must_use]
     pub fn change_status_since(&self, sequence: u64) -> RetainedStatus {
@@ -1004,12 +1034,27 @@ where
         self.retained_status_for(sequence, has_pending)
     }
 
+    /// Borrows unfiltered changes strictly after `since`, in sequence order,
+    /// without allocating or cloning payloads. Returns [`RetainedGap`] before
+    /// iteration if `since` is below the retained floor or ahead of the tail.
+    ///
+    /// Use this for trusted local processing. Use [`Self::changes_since_visible`]
+    /// for observer delivery so visibility transitions are redacted correctly.
+    pub fn iter_changes_since(
+        &self,
+        since: u64,
+    ) -> RetainedResult<impl ExactSizeIterator<Item = &StoreChange<Sc>> + DoubleEndedIterator> {
+        self.ensure_retained_since(since)?;
+        let start = self.first_change_index_after(since);
+        Ok(self.changes.range(start..).map(|entry| &entry.change))
+    }
+
     /// Returns all retained store changes with `sequence > since`, or a
     /// retained-gap error when the requested range has been compacted away.
     ///
     /// Change order matches store sequence order.
     pub fn changes_since(&self, since: u64) -> RetainedChanges<Sc> {
-        self.changes_since_scoped(since, &WatchScope::All)
+        Ok(self.iter_changes_since(since)?.cloned().collect())
     }
 
     /// Returns all retained store changes matching `scope` with
@@ -1022,14 +1067,10 @@ where
         since: u64,
         scope: &SchemaWatchScope<Sc>,
     ) -> RetainedChanges<Sc> {
-        self.ensure_retained_since(since)?;
-        let start = self.first_change_index_after(since);
-
         Ok(self
-            .changes
-            .range(start..)
-            .filter(|entry| scope.matches(entry.change.address()))
-            .map(|entry| entry.change.clone())
+            .iter_changes_since(since)?
+            .filter(|change| scope.matches(change.address()))
+            .cloned()
             .collect())
     }
 
@@ -3108,6 +3149,66 @@ mod tests {
             member_watcher.status_visible(&store, &member_visibility),
             RetainedStatus::UpToDate
         ));
+    }
+
+    #[test]
+    fn borrowed_changes_and_explicit_windows_preserve_live_state_and_cursor_bounds() {
+        let mut store = InMemoryStore::<UnitSchema>::new();
+        assert_eq!(store.discard_changes(), 0);
+        let beacon =
+            ruthere_core::PresenceBeacon::<UnitSchema>::new(PresenceAddress::new(1, 2, Some(3)), 4);
+        let key = PresenceEntryKey::from(&beacon);
+        for t in 1..=4 {
+            let update = beacon
+                .update_at(Timestamp::new(t))
+                .set_last_seen(Timestamp::new(t))
+                .set_activity(if t % 2 == 0 {
+                    Activity::Editing
+                } else {
+                    Activity::Idle
+                });
+            assert_eq!(key, PresenceEntryKey::from(&update));
+            assert_eq!(store.publish(update), PublishOutcome::Recorded(t));
+        }
+        assert_eq!(store.compact_to_latest(u64::MAX), 0);
+        assert_eq!(store.compact_to_latest(2), 2);
+        assert_eq!(store.compact_to_latest(3), 0);
+        assert_eq!(store.retained_floor_sequence(), 2);
+        {
+            let mut changes = store.iter_changes_since(2).unwrap();
+            assert_eq!(changes.len(), 2);
+            let first = changes.next().unwrap();
+            assert!(core::ptr::eq(first, &store.changes[0].change));
+            assert_eq!(first.sequence, 3);
+            assert_eq!(changes.next_back().unwrap().sequence, 4);
+        }
+        assert_eq!(store.iter_changes_since(4).unwrap().len(), 0);
+        for since in [1, 5] {
+            assert_eq!(
+                store.iter_changes_since(since).err(),
+                Some(super::RetainedGap::new(since, 2, 4))
+            );
+        }
+
+        let before = store.snapshot(&key).unwrap();
+        assert_eq!(store.discard_changes(), 2);
+        assert_eq!(store.retained_floor_sequence(), 4);
+        assert_eq!(store.stats().compacted_changes, 4);
+        assert_eq!(store.snapshot(&key), Some(before));
+        assert_eq!(store.last_sequence(), 4);
+        assert_eq!(store.retract(&key), Some(5));
+        assert!(
+            store
+                .iter_changes_since(4)
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_removal()
+        );
+        assert_eq!(store.compact_to_latest(0), 1);
+        assert_eq!(store.discard_changes(), 0);
+        assert_eq!(store.stats().retained_changes, 0);
+        assert_eq!(store.stats().compacted_changes, 5);
     }
 
     #[test]

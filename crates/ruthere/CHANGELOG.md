@@ -28,8 +28,11 @@ The latest release notes for `ruthere` are for [0.1.0](#010-2026-12-15).
   `len_in_scope`, `retract_scope` and `retract_where` forwarded on
   `PresenceServer`).
 - Add `address`, `origin`, `entry_key` and `is_removal` accessors on
-  `StoreChange` and `StoreChangeKind`, plus `From<&PresenceSnapshot>` and
-  `From<&PresenceUpdate>` conversions for `PresenceEntryKey`.
+  `StoreChange` and `StoreChangeKind`. Derive a `PresenceEntryKey` from a
+  borrowed beacon, snapshot, or update.
+- Inspect unfiltered history without cloning using `InMemoryStore::iter_changes_since`.
+- Trim a batch's history explicitly with `compact_to_latest` or `discard_changes`
+  on `InMemoryStore` and `PresenceServer`. Existing retention defaults are unchanged.
 
 ## [0.1.0][] (2026-12-15)
 
