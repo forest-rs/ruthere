@@ -12,6 +12,15 @@ The latest release notes for `ruthere_wire` are for [0.1.0](#010-2026-12-15).
 
 ## [Unreleased]
 
+### Added
+
+- Add `RemoteReplica::apply_event_with_changes` and
+  `AsyncWatcher::step_with_changes` to return the exact canonical `StoreChange`
+  records applied from each delta batch without adding cloning overhead to
+  `apply_event` or `step`.
+- Add `RemoteReplica::contains_key` and forward `retract_scope` and
+  `retract_where` on `WatchHost`.
+
 ## [0.1.0][] (2026-12-15)
 
 This release has an [MSRV][] of 1.88.

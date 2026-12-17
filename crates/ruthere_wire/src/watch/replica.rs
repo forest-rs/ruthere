@@ -7,7 +7,7 @@ use core::fmt::{self, Debug};
 use core::marker::PhantomData;
 
 use hashbrown::HashMap;
-use ruthere::{PresenceEntryKey, SchemaEntryKey, SchemaWatchScope, StoreChangeKind};
+use ruthere::{PresenceEntryKey, SchemaEntryKey, SchemaWatchScope, StoreChange, StoreChangeKind};
 use ruthere_core::{
     Activity, Availability, BuiltinFacet, BuiltinFacetKind, Expiry, ExtensionFacet, FacetChange,
     PresenceFacet, PresenceFacetKind, PresenceSchema, PresenceSnapshot, PresenceUpdate,
@@ -541,15 +541,47 @@ where
     /// Subscription generation and wire validation run before mutating replica
     /// state so delayed or malformed frames never corrupt or roll back the
     /// replica.
+    ///
+    /// Use [`Self::apply_event_with_changes`] when you also need the exact
+    /// canonical [`StoreChange`] records applied from an incremental delta
+    /// batch (for example to drive notification feeds or transition diffs).
     pub fn apply_event(
         &mut self,
         event: WireWatchEvent<Sc>,
         limits: &WireLimits,
     ) -> Result<ApplyOutcome, ReplicaError> {
+        let (outcome, _) = self.apply_event_inner(event, limits, false)?;
+        Ok(outcome)
+    }
+
+    /// Validates and applies one [`WireWatchEvent`] from the server, also
+    /// returning the exact canonical [`StoreChange`] records applied from a
+    /// [`WireWatchEvent::Delta`] batch.
+    ///
+    /// For partially overlapping retry batches, only changes strictly beyond
+    /// the replica's previous sequence are applied and returned, so the
+    /// returned vector length always matches `applied_changes` in
+    /// [`ApplyOutcome::DeltaApplied`]. For non-delta outcomes (`BaselineApplied`,
+    /// `DuplicateIgnored`, `StaleEventIgnored`, `ResyncRequired`), the returned
+    /// vector is empty.
+    pub fn apply_event_with_changes(
+        &mut self,
+        event: WireWatchEvent<Sc>,
+        limits: &WireLimits,
+    ) -> Result<(ApplyOutcome, Vec<StoreChange<Sc>>), ReplicaError> {
+        self.apply_event_inner(event, limits, true)
+    }
+
+    fn apply_event_inner(
+        &mut self,
+        event: WireWatchEvent<Sc>,
+        limits: &WireLimits,
+        collect_changes: bool,
+    ) -> Result<(ApplyOutcome, Vec<StoreChange<Sc>>), ReplicaError> {
         let event_generation = event.generation();
         if event_generation < self.expected_generation {
             self.stats.stale_events_ignored = self.stats.stale_events_ignored.saturating_add(1);
-            return Ok(ApplyOutcome::StaleEventIgnored);
+            return Ok((ApplyOutcome::StaleEventIgnored, Vec::new()));
         }
         if event_generation > self.expected_generation {
             return Err(ReplicaError::UnexpectedGeneration {
@@ -573,7 +605,7 @@ where
                 {
                     self.stats.stale_events_ignored =
                         self.stats.stale_events_ignored.saturating_add(1);
-                    return Ok(ApplyOutcome::StaleEventIgnored);
+                    return Ok((ApplyOutcome::StaleEventIgnored, Vec::new()));
                 }
 
                 let snapshot_count = snapshots.len();
@@ -584,10 +616,13 @@ where
                 self.clock_domain = Some(clock_domain);
                 self.state = ReplicaState::Synced(position);
                 self.stats.baselines_applied = self.stats.baselines_applied.saturating_add(1);
-                Ok(ApplyOutcome::BaselineApplied {
-                    position,
-                    snapshot_count,
-                })
+                Ok((
+                    ApplyOutcome::BaselineApplied {
+                        position,
+                        snapshot_count,
+                    },
+                    Vec::new(),
+                ))
             }
             WireWatchEvent::Delta(batch) => {
                 let (from, to, changes) = batch.try_into_canonical(limits)?;
@@ -601,13 +636,13 @@ where
                         current_epoch: from.epoch,
                     };
                     self.invalidate(reason);
-                    return Ok(ApplyOutcome::ResyncRequired(reason));
+                    return Ok((ApplyOutcome::ResyncRequired(reason), Vec::new()));
                 }
 
                 if from.view != current.view {
                     let reason = ResyncReason::ScopeOrPolicyChanged;
                     self.invalidate(reason);
-                    return Ok(ApplyOutcome::ResyncRequired(reason));
+                    return Ok((ApplyOutcome::ResyncRequired(reason), Vec::new()));
                 }
 
                 // Exact up-to-date poll with no new sequence advance.
@@ -616,16 +651,19 @@ where
                     && changes.is_empty()
                 {
                     self.stats.deltas_applied = self.stats.deltas_applied.saturating_add(1);
-                    return Ok(ApplyOutcome::DeltaApplied {
-                        position: current,
-                        applied_changes: 0,
-                    });
+                    return Ok((
+                        ApplyOutcome::DeltaApplied {
+                            position: current,
+                            applied_changes: 0,
+                        },
+                        Vec::new(),
+                    ));
                 }
 
                 // Pure duplicate redelivery already covered by current.sequence.
                 if to.sequence <= current.sequence {
                     self.stats.duplicates_ignored = self.stats.duplicates_ignored.saturating_add(1);
-                    return Ok(ApplyOutcome::DuplicateIgnored);
+                    return Ok((ApplyOutcome::DuplicateIgnored, Vec::new()));
                 }
 
                 // Discontinuity: an intervening batch was missed in transit.
@@ -636,15 +674,23 @@ where
                         received_to: to.sequence,
                     };
                     self.invalidate(reason);
-                    return Ok(ApplyOutcome::ResyncRequired(reason));
+                    return Ok((ApplyOutcome::ResyncRequired(reason), Vec::new()));
                 }
 
                 // Apply only changes strictly beyond current.sequence so
                 // partially overlapping retries are idempotent.
                 let mut applied_changes = 0;
+                let mut reported = if collect_changes {
+                    Vec::with_capacity(changes.len())
+                } else {
+                    Vec::new()
+                };
                 for change in changes {
                     if change.sequence <= current.sequence {
                         continue;
+                    }
+                    if collect_changes {
+                        reported.push(change.clone());
                     }
                     self.apply_store_change(change.kind);
                     applied_changes += 1;
@@ -657,16 +703,26 @@ where
                     .changes_applied
                     .saturating_add(applied_changes as u64);
 
-                Ok(ApplyOutcome::DeltaApplied {
-                    position: to,
-                    applied_changes,
-                })
+                Ok((
+                    ApplyOutcome::DeltaApplied {
+                        position: to,
+                        applied_changes,
+                    },
+                    reported,
+                ))
             }
             WireWatchEvent::ResyncRequired { reason, .. } => {
                 self.invalidate(reason);
-                Ok(ApplyOutcome::ResyncRequired(reason))
+                Ok((ApplyOutcome::ResyncRequired(reason), Vec::new()))
             }
         }
+    }
+
+    /// Returns `true` when an entry is currently present in the replica for
+    /// `key` (`O(1)`).
+    #[must_use]
+    pub fn contains_key(&self, key: &SchemaEntryKey<Sc>) -> bool {
+        self.key_to_id.contains_key(key)
     }
 
     /// Returns the materialized snapshot for one exact `(address, origin)` key,

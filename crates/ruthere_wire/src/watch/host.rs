@@ -257,6 +257,22 @@ where
         self.server.retract(key)
     }
 
+    /// Explicitly retracts all stored entries matching `scope` in deterministic
+    /// entry insertion order, returning how many entries were removed.
+    pub fn retract_scope(&mut self, scope: &SchemaWatchScope<Sc>) -> usize {
+        self.server.retract_scope(scope)
+    }
+
+    /// Explicitly retracts all stored entries whose `(address, origin)` key
+    /// satisfies `predicate` in deterministic entry insertion order, returning
+    /// how many entries were removed.
+    pub fn retract_where<F>(&mut self, predicate: F) -> usize
+    where
+        F: FnMut(&SchemaEntryKey<Sc>) -> bool,
+    {
+        self.server.retract_where(predicate)
+    }
+
     /// Expires entries whose deadline has elapsed by `now`.
     pub fn expire(&mut self, now: Timestamp) -> usize {
         self.server.expire(now)

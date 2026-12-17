@@ -1869,3 +1869,223 @@ fn watch_host_try_receive_prevents_unresynchronizable_store_state() {
         .expect("all admitted state must remain representable in a fresh baseline");
     assert_eq!(baseline.snapshots.len(), 2);
 }
+
+#[test]
+fn watch_host_retract_scope_retract_where_and_replica_contains_key() {
+    let limits = WireLimits::default();
+    let mut host =
+        WatchHost::<TestSchema>::new(3, ClockDomain::MonotonicMillis).with_limits(limits);
+    let scope = WatchScope::All;
+    let view_key = ("viewer", 1_u64);
+    let allow_all = by_visibility_label(|_: &Visibility<String>| true);
+
+    let key_a = PresenceEntryKey::new(
+        PresenceAddress::new("alice".into(), "room-1".into(), Some(1)),
+        10_u64,
+    );
+    let key_b = PresenceEntryKey::new(
+        PresenceAddress::new("bob".into(), "room-1".into(), Some(2)),
+        10_u64,
+    );
+    let key_c = PresenceEntryKey::new(
+        PresenceAddress::new("carol".into(), "room-2".into(), Some(3)),
+        20_u64,
+    );
+
+    for (key, ts) in [(&key_a, 10_u64), (&key_b, 20), (&key_c, 30)] {
+        let _ = host
+            .try_receive(
+                PresenceUpdate::new(
+                    key.address.clone(),
+                    key.origin,
+                    Visibility::Public,
+                    Timestamp::new(ts),
+                    Expiry::Never,
+                )
+                .set_activity(Activity::Acting),
+            )
+            .unwrap();
+    }
+
+    let mut replica = RemoteReplica::<TestSchema>::new();
+    let sub = replica.begin_request(&scope);
+    let base = host.handle_request(&sub, &view_key, &allow_all).unwrap();
+    let _ = replica.apply_event(base, &limits).unwrap();
+    assert!(replica.contains_key(&key_a));
+    assert!(replica.contains_key(&key_b));
+    assert!(replica.contains_key(&key_c));
+
+    // Retract everything from origin 10 via `retract_where`.
+    assert_eq!(host.retract_where(|k| k.origin == 10), 2);
+    let delta = host
+        .poll(
+            replica.generation(),
+            &scope,
+            &view_key,
+            &allow_all,
+            replica.position().unwrap(),
+        )
+        .unwrap();
+    let (outcome, applied) = replica.apply_event_with_changes(delta, &limits).unwrap();
+    assert!(matches!(
+        outcome,
+        ApplyOutcome::DeltaApplied {
+            applied_changes: 2,
+            ..
+        }
+    ));
+    assert_eq!(applied.len(), 2);
+    assert!(applied.iter().all(ruthere::StoreChange::is_removal));
+    assert!(!replica.contains_key(&key_a));
+    assert!(!replica.contains_key(&key_b));
+    assert!(replica.contains_key(&key_c));
+
+    // Retract remaining room-2 via `retract_scope`.
+    assert_eq!(host.retract_scope(&WatchScope::Context("room-2".into())), 1);
+    let delta2 = host
+        .poll(
+            replica.generation(),
+            &scope,
+            &view_key,
+            &allow_all,
+            replica.position().unwrap(),
+        )
+        .unwrap();
+    let (_, applied2) = replica.apply_event_with_changes(delta2, &limits).unwrap();
+    assert_eq!(applied2.len(), 1);
+    assert_eq!(applied2[0].entry_key(), key_c);
+    assert!(!replica.contains_key(&key_c));
+}
+
+#[test]
+fn async_watcher_step_with_changes_reports_exact_applied_changes() {
+    struct ScriptedTransport {
+        sent: Vec<WireWatchRequest<TestSchema>>,
+        incoming: VecDeque<WireWatchEvent<TestSchema>>,
+    }
+
+    impl WatchTransport<TestSchema> for ScriptedTransport {
+        type Error = &'static str;
+
+        async fn send_request(
+            &mut self,
+            request: WireWatchRequest<TestSchema>,
+        ) -> Result<(), Self::Error> {
+            self.sent.push(request);
+            Ok(())
+        }
+
+        async fn next_event(&mut self) -> Result<Option<WireWatchEvent<TestSchema>>, Self::Error> {
+            Ok(self.incoming.pop_front())
+        }
+    }
+
+    let limits = WireLimits::default();
+    let mut host =
+        WatchHost::<TestSchema>::new(11, ClockDomain::MonotonicMillis).with_limits(limits);
+    let scope = WatchScope::Context("room-1".into());
+    let view_key = ("alice", 1_u64);
+    let allow_all = by_visibility_label(|_: &Visibility<String>| true);
+
+    // Initial entry at seq #1.
+    let _ = host
+        .try_receive(
+            PresenceUpdate::new(
+                PresenceAddress::new("alice".into(), "room-1".into(), Some(1)),
+                1_u64,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Observing),
+        )
+        .unwrap();
+    let base = host
+        .baseline(1, &scope, &view_key, &allow_all)
+        .map(WireWatchEvent::Baseline)
+        .unwrap();
+    let pos1 = host.position_for(&view_key, &scope);
+
+    // Publish seq #2.
+    let _ = host
+        .try_receive(
+            PresenceUpdate::new(
+                PresenceAddress::new("bob".into(), "room-1".into(), Some(2)),
+                2_u64,
+                Visibility::Public,
+                Timestamp::new(20),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Editing),
+        )
+        .unwrap();
+    let delta_1_to_2 = host.poll(1, &scope, &view_key, &allow_all, pos1).unwrap();
+
+    // Publish seq #3, and build an overlapping batch spanning 1..=3.
+    let _ = host
+        .try_receive(
+            PresenceUpdate::new(
+                PresenceAddress::new("carol".into(), "room-1".into(), Some(3)),
+                3_u64,
+                Visibility::Public,
+                Timestamp::new(30),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Acting),
+        )
+        .unwrap();
+    let overlapping_1_to_3 = host.poll(1, &scope, &view_key, &allow_all, pos1).unwrap();
+
+    let mut incoming = VecDeque::new();
+    incoming.push_back(base);
+    incoming.push_back(delta_1_to_2);
+    incoming.push_back(overlapping_1_to_3);
+
+    let transport = ScriptedTransport {
+        sent: Vec::new(),
+        incoming,
+    };
+    let mut watcher = AsyncWatcher::new(transport, scope, limits);
+
+    // Step 1: Baseline returns empty change list.
+    let (outcome1, changes1) = block_on_ready(watcher.step_with_changes()).unwrap();
+    assert!(matches!(
+        outcome1,
+        WatchStepOutcome::BaselineApplied {
+            snapshot_count: 1,
+            ..
+        }
+    ));
+    assert!(changes1.is_empty());
+
+    // Step 2: Delta 1->2 reports exactly seq #2 ("bob").
+    let (outcome2, changes2) = block_on_ready(watcher.step_with_changes()).unwrap();
+    assert!(matches!(
+        outcome2,
+        WatchStepOutcome::DeltaApplied {
+            applied_changes: 1,
+            ..
+        }
+    ));
+    assert_eq!(changes2.len(), 1);
+    assert_eq!(changes2[0].sequence, 2);
+    assert_eq!(changes2[0].address().subject, "bob");
+
+    // Step 3: Overlapping batch 1->3 applies and reports ONLY seq #3 ("carol").
+    let (outcome3, changes3) = block_on_ready(watcher.step_with_changes()).unwrap();
+    assert!(matches!(
+        outcome3,
+        WatchStepOutcome::DeltaApplied {
+            applied_changes: 1,
+            ..
+        }
+    ));
+    assert_eq!(changes3.len(), 1);
+    assert_eq!(changes3[0].sequence, 3);
+    assert_eq!(changes3[0].address().subject, "carol");
+
+    // Step 4: Clean stream close returns empty change list.
+    let (outcome4, changes4) = block_on_ready(watcher.step_with_changes()).unwrap();
+    assert_eq!(outcome4, WatchStepOutcome::StreamClosed);
+    assert!(changes4.is_empty());
+}
