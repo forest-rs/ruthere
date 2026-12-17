@@ -110,6 +110,12 @@ where
         self.store.len_in_scope(scope)
     }
 
+    /// Returns the number of stored entries asserted by `origin` (`O(1)`).
+    #[must_use]
+    pub fn len_for_origin(&self, origin: &Sc::Origin) -> usize {
+        self.store.len_for_origin(origin)
+    }
+
     /// Returns the most recently assigned store sequence.
     #[must_use]
     pub const fn last_sequence(&self) -> u64 {
@@ -176,6 +182,13 @@ where
     /// entry insertion order, returning how many entries were removed.
     pub fn retract_scope(&mut self, scope: &SchemaWatchScope<Sc>) -> usize {
         self.store.retract_scope(scope)
+    }
+
+    /// Explicitly removes all stored entries asserted by `origin` in
+    /// deterministic entry insertion order (`O(k log n)` via the secondary
+    /// origin index), returning how many entries were removed.
+    pub fn retract_origin(&mut self, origin: &Sc::Origin) -> usize {
+        self.store.retract_origin(origin)
     }
 
     /// Explicitly removes all stored entries whose `(address, origin)` key

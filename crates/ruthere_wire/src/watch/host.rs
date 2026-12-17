@@ -10,8 +10,8 @@ use ruthere::{
     VisibilityPolicy, WatchScope,
 };
 use ruthere_core::{
-    ExtensionFacet, FacetChange, PresenceFacet, PresenceFacetKind, PresenceSchema, PresenceUpdate,
-    Timestamp,
+    BuiltinFacetKind, ExtensionFacet, FacetChange, PresenceFacetKind, PresenceSchema,
+    PresenceUpdate, Timestamp,
 };
 
 use crate::v1::{
@@ -199,16 +199,26 @@ where
             self.limits.max_changes_per_update,
         )?;
 
-        let key = PresenceEntryKey::new(update.address.clone(), update.origin.clone());
-        let existing = self.server.store().snapshot(&key);
-
-        if let Some(existing) = existing {
-            if update.observed_at < existing.observed_at {
+        let key = PresenceEntryKey::from(update);
+        if let Some(existing) = self.server.store().entry(&key) {
+            if update.observed_at < existing.observed_at() {
                 // Stale updates are ignored without mutating materialized state.
                 return Ok(());
             }
             let mut kinds: HashSet<PresenceFacetKind<<Sc::Extension as ExtensionFacet>::Kind>> =
-                existing.facets.iter().map(PresenceFacet::kind).collect();
+                HashSet::with_capacity(existing.facet_count().saturating_add(update.changes.len()));
+            if existing.availability().is_some() {
+                kinds.insert(PresenceFacetKind::Builtin(BuiltinFacetKind::Availability));
+            }
+            if existing.activity().is_some() {
+                kinds.insert(PresenceFacetKind::Builtin(BuiltinFacetKind::Activity));
+            }
+            if existing.last_seen().is_some() {
+                kinds.insert(PresenceFacetKind::Builtin(BuiltinFacetKind::LastSeen));
+            }
+            for facet in existing.extension_facets() {
+                kinds.insert(PresenceFacetKind::Extension(facet.kind()));
+            }
             for change in &update.changes {
                 match change {
                     FacetChange::Set(facet) => {
@@ -261,6 +271,13 @@ where
     /// entry insertion order, returning how many entries were removed.
     pub fn retract_scope(&mut self, scope: &SchemaWatchScope<Sc>) -> usize {
         self.server.retract_scope(scope)
+    }
+
+    /// Explicitly retracts all stored entries asserted by `origin` in
+    /// deterministic entry insertion order (`O(k log n)` via the secondary
+    /// origin index), returning how many entries were removed.
+    pub fn retract_origin(&mut self, origin: &Sc::Origin) -> usize {
+        self.server.retract_origin(origin)
     }
 
     /// Explicitly retracts all stored entries whose `(address, origin)` key

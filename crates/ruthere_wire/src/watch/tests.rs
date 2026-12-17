@@ -1915,8 +1915,8 @@ fn watch_host_retract_scope_retract_where_and_replica_contains_key() {
     assert!(replica.contains_key(&key_b));
     assert!(replica.contains_key(&key_c));
 
-    // Retract everything from origin 10 via `retract_where`.
-    assert_eq!(host.retract_where(|k| k.origin == 10), 2);
+    // Retract everything from origin 10 via `retract_origin`.
+    assert_eq!(host.retract_origin(&10), 2);
     let delta = host
         .poll(
             replica.generation(),

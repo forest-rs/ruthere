@@ -10,7 +10,7 @@
 //! truth; subject summaries are derived projections over those snapshots.
 
 use alloc::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, VecDeque, btree_set},
     vec::Vec,
 };
 use core::fmt::{self, Debug};
@@ -484,6 +484,193 @@ where
     }
 }
 
+/// Zero-allocation borrowed read view over a single live entry stored in an
+/// [`InMemoryStore`].
+///
+/// Returned by [`InMemoryStore::entry`], [`InMemoryStore::entry_visible`],
+/// [`InMemoryStore::entries_in_scope`], [`InMemoryStore::entries_in_scope_visible`],
+/// [`InMemoryStore::entries_for_origin`],
+/// [`InMemoryStore::entries_for_origin_visible`], and
+/// [`InMemoryStore::entries_for_address`].
+///
+/// Use `EntryView` to inspect keys, liveness metadata, visibility, built-in
+/// facets, and extension facets without allocating or cloning a full
+/// [`PresenceSnapshot`]. Call [`Self::to_snapshot`] only for entries you
+/// actually need to materialize as owned snapshots.
+pub struct EntryView<'a, Sc>
+where
+    Sc: PresenceSchema,
+{
+    entry: &'a StoredEntry<Sc>,
+}
+
+impl<Sc> Clone for EntryView<'_, Sc>
+where
+    Sc: PresenceSchema,
+{
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Sc> Copy for EntryView<'_, Sc> where Sc: PresenceSchema {}
+
+impl<Sc> Debug for EntryView<'_, Sc>
+where
+    Sc: PresenceSchema,
+    Sc::Visibility: Debug,
+    Sc::Extension: Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntryView")
+            .field("key", &self.entry.key)
+            .field("visibility", &self.entry.state.visibility)
+            .field("observed_at", &self.entry.state.observed_at)
+            .field("expiry", &self.entry.state.expiry)
+            .field("availability", &self.entry.state.availability)
+            .field("activity", &self.entry.state.activity)
+            .field("last_seen", &self.entry.state.last_seen)
+            .field("extension_count", &self.entry.state.extensions.len())
+            .finish()
+    }
+}
+
+impl<'a, Sc> EntryView<'a, Sc>
+where
+    Sc: PresenceSchema,
+{
+    const fn new(entry: &'a StoredEntry<Sc>) -> Self {
+        Self { entry }
+    }
+
+    /// Returns the canonical stored `(address, origin)` key.
+    #[must_use]
+    pub const fn key(&self) -> &'a SchemaEntryKey<Sc> {
+        &self.entry.key
+    }
+
+    /// Returns the canonical stored presence address.
+    #[must_use]
+    pub const fn address(&self) -> &'a SchemaAddress<Sc> {
+        &self.entry.key.address
+    }
+
+    /// Returns the canonical asserting origin.
+    #[must_use]
+    pub const fn origin(&self) -> &'a Sc::Origin {
+        &self.entry.key.origin
+    }
+
+    /// Returns the canonical stored visibility label.
+    #[must_use]
+    pub const fn visibility(&self) -> &'a Visibility<Sc::Visibility> {
+        &self.entry.state.visibility
+    }
+
+    /// Returns the entry's latest observation timestamp.
+    #[must_use]
+    pub const fn observed_at(&self) -> Timestamp {
+        self.entry.state.observed_at
+    }
+
+    /// Returns the entry's expiry deadline.
+    #[must_use]
+    pub const fn expiry(&self) -> Expiry {
+        self.entry.state.expiry
+    }
+
+    /// Returns `true` when this entry's expiry deadline has elapsed by `now`.
+    #[must_use]
+    pub const fn is_expired_by(&self, now: Timestamp) -> bool {
+        self.entry.state.expiry.is_expired_by(now)
+    }
+
+    /// Returns the built-in [`Availability`] facet, if present.
+    #[must_use]
+    pub const fn availability(&self) -> Option<Availability> {
+        self.entry.state.availability
+    }
+
+    /// Returns the built-in [`Activity`] facet, if present.
+    #[must_use]
+    pub const fn activity(&self) -> Option<Activity> {
+        self.entry.state.activity
+    }
+
+    /// Returns the built-in `LastSeen` timestamp facet, if present.
+    #[must_use]
+    pub const fn last_seen(&self) -> Option<Timestamp> {
+        self.entry.state.last_seen
+    }
+
+    /// Returns the application-defined extension facet matching `kind`, if
+    /// present, without allocating or cloning.
+    #[must_use]
+    pub fn extension_facet(
+        &self,
+        kind: &<Sc::Extension as ExtensionFacet>::Kind,
+    ) -> Option<&'a Sc::Extension> {
+        self.entry
+            .state
+            .extensions
+            .iter()
+            .find_map(|(stored_kind, facet)| (stored_kind == kind).then_some(facet))
+    }
+
+    /// Returns a zero-allocation iterator over all stored extension facets in
+    /// deterministic first-insertion order.
+    ///
+    /// The returned iterator borrows only the underlying store (`'a`) and not
+    /// `&self`.
+    pub fn extension_facets(&self) -> impl Iterator<Item = &'a Sc::Extension> + use<'a, Sc> {
+        self.entry.state.extensions.iter().map(|(_, facet)| facet)
+    }
+
+    /// Returns the total number of materialized facets (built-ins plus
+    /// extensions) currently stored on this entry (`O(1)`).
+    #[must_use]
+    pub fn facet_count(&self) -> usize {
+        usize::from(self.entry.state.availability.is_some())
+            + usize::from(self.entry.state.activity.is_some())
+            + usize::from(self.entry.state.last_seen.is_some())
+            + self.entry.state.extensions.len()
+    }
+
+    /// Materializes an owned [`PresenceSnapshot`] for this entry.
+    #[must_use]
+    pub fn to_snapshot(&self) -> PresenceSnapshot<Sc> {
+        materialize_snapshot(&self.entry.key, &self.entry.state)
+    }
+}
+
+enum EntryIdIter<'a> {
+    Empty,
+    Set(btree_set::Iter<'a, u64>),
+    Intersection {
+        smaller: btree_set::Iter<'a, u64>,
+        larger: &'a BTreeSet<u64>,
+    },
+}
+
+impl Iterator for EntryIdIter<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Set(iter) => iter.next().copied(),
+            Self::Intersection { smaller, larger } => {
+                for &id in smaller.by_ref() {
+                    if larger.contains(&id) {
+                        return Some(id);
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct StoreCounters {
     recorded_publishes: u64,
@@ -505,27 +692,35 @@ struct StoreCounters {
 /// # Method Groups
 ///
 /// - **Writes & lifecycle:** [`Self::publish`], [`Self::retract`],
+///   [`Self::retract_scope`], [`Self::retract_origin`], [`Self::retract_where`],
 ///   [`Self::next_expiry`], [`Self::expire`], and
 ///   [`Self::compact_changes_through`].
+/// - **Zero-allocation borrowed views:** [`Self::entry`],
+///   [`Self::entry_visible`], [`Self::entries_in_scope`],
+///   [`Self::entries_in_scope_visible`], [`Self::entries_for_origin`],
+///   [`Self::entries_for_origin_visible`], and [`Self::entries_for_address`].
 /// - **Raw canonical snapshots:** [`Self::snapshot`],
 ///   [`Self::snapshots_for_address`], [`Self::snapshots_in_context`],
-///   [`Self::snapshots_for_subject`], [`Self::snapshots_in_scope`], plus
-///   `*_visible` variants accepting a [`VisibilityPolicy`].
+///   [`Self::snapshots_for_subject`], [`Self::snapshots_for_origin`],
+///   [`Self::snapshots_in_scope`], plus `*_visible` variants accepting a
+///   [`VisibilityPolicy`].
 /// - **Derived subject projections:** [`Self::subject_summary_in_context`],
 ///   [`Self::subject_summaries_in_context`],
-///   [`Self::subject_summaries_for_subject`], plus `*_visible` and
+///   [`Self::subject_summaries_for_subject`],
+///   [`Self::subject_summaries_in_scope`], plus `*_visible` and
 ///   `*_with_policy` variants.
 /// - **Retained change log:** [`Self::changes_since`],
 ///   [`Self::changes_since_visible_scoped`],
 ///   [`Self::changes_since_visible_scoped_bounded`], and status probes (usually
 ///   driven via [`WatcherCursor`]).
-/// - **Diagnostics:** [`Self::stats`], [`Self::len`], [`Self::last_sequence`],
+/// - **Diagnostics:** [`Self::stats`], [`Self::len`], [`Self::len_in_scope`],
+///   [`Self::len_for_origin`], [`Self::contains_key`], [`Self::last_sequence`],
 ///   and [`Self::retained_floor_sequence`].
 ///
-/// Entries are indexed internally by key, context, subject, address, and expiry
-/// deadline so common lookups and expiry passes avoid full-store scans while
-/// keeping read and expiry order deterministic. Empty index buckets are pruned
-/// when entries are removed.
+/// Entries are indexed internally by key, context, subject, address, origin,
+/// and expiry deadline so common lookups, origin disconnect teardowns, and
+/// expiry passes avoid full-store scans while keeping read and expiry order
+/// deterministic. Empty index buckets are pruned when entries are removed.
 pub struct InMemoryStore<Sc>
 where
     Sc: PresenceSchema,
@@ -535,10 +730,12 @@ where
     retained_floor_sequence: u64,
     changes: VecDeque<RetainedChange<Sc>>,
     entries: HashMap<u64, StoredEntry<Sc>>,
+    live_ids: BTreeSet<u64>,
     key_to_id: HashMap<SchemaEntryKey<Sc>, u64>,
     by_context: HashMap<Sc::Context, BTreeSet<u64>>,
     by_subject: HashMap<Sc::Subject, BTreeSet<u64>>,
     by_address: HashMap<SchemaAddress<Sc>, BTreeSet<u64>>,
+    by_origin: HashMap<Sc::Origin, BTreeSet<u64>>,
     by_expiry: BTreeSet<(Timestamp, u64)>,
     counters: StoreCounters,
 }
@@ -554,10 +751,12 @@ where
             retained_floor_sequence: self.retained_floor_sequence,
             changes: self.changes.clone(),
             entries: self.entries.clone(),
+            live_ids: self.live_ids.clone(),
             key_to_id: self.key_to_id.clone(),
             by_context: self.by_context.clone(),
             by_subject: self.by_subject.clone(),
             by_address: self.by_address.clone(),
+            by_origin: self.by_origin.clone(),
             by_expiry: self.by_expiry.clone(),
             counters: self.counters,
         }
@@ -577,10 +776,12 @@ where
             .field("retained_floor_sequence", &self.retained_floor_sequence)
             .field("changes", &self.changes)
             .field("entries", &self.entries)
+            .field("live_ids", &self.live_ids)
             .field("key_to_id", &self.key_to_id)
             .field("by_context", &self.by_context)
             .field("by_subject", &self.by_subject)
             .field("by_address", &self.by_address)
+            .field("by_origin", &self.by_origin)
             .field("by_expiry", &self.by_expiry)
             .field("counters", &self.counters)
             .finish()
@@ -598,10 +799,12 @@ where
             retained_floor_sequence: 0,
             changes: VecDeque::new(),
             entries: HashMap::new(),
+            live_ids: BTreeSet::new(),
             key_to_id: HashMap::new(),
             by_context: HashMap::new(),
             by_subject: HashMap::new(),
             by_address: HashMap::new(),
+            by_origin: HashMap::new(),
             by_expiry: BTreeSet::new(),
             counters: StoreCounters::default(),
         }
@@ -666,6 +869,12 @@ where
                 smaller.iter().filter(|id| larger.contains(*id)).count()
             }
         }
+    }
+
+    /// Returns the number of stored entries asserted by `origin` (`O(1)`).
+    #[must_use]
+    pub fn len_for_origin(&self, origin: &Sc::Origin) -> usize {
+        self.by_origin.get(origin).map_or(0, BTreeSet::len)
     }
 
     /// Returns the most recently assigned store sequence.
@@ -1082,39 +1291,28 @@ where
     /// Scoped variants (`Context`, `Subject`, `SubjectInContext`) use secondary
     /// indices directly without materializing snapshots or cloning facets.
     pub fn retract_scope(&mut self, scope: &SchemaWatchScope<Sc>) -> usize {
-        let ids: Vec<u64> = match scope {
-            WatchScope::All => {
-                let mut all: Vec<u64> = self.entries.keys().copied().collect();
-                all.sort_unstable();
-                all
-            }
-            WatchScope::Context(context) => self
-                .by_context
-                .get(context)
-                .map_or_else(Vec::new, |ids| ids.iter().copied().collect()),
-            WatchScope::Subject(subject) => self
-                .by_subject
-                .get(subject)
-                .map_or_else(Vec::new, |ids| ids.iter().copied().collect()),
-            WatchScope::SubjectInContext { subject, context } => {
-                let (Some(subject_ids), Some(context_ids)) =
-                    (self.by_subject.get(subject), self.by_context.get(context))
-                else {
-                    return 0;
-                };
-                let (smaller, larger) = if subject_ids.len() <= context_ids.len() {
-                    (subject_ids, context_ids)
-                } else {
-                    (context_ids, subject_ids)
-                };
-                smaller
-                    .iter()
-                    .copied()
-                    .filter(|id| larger.contains(id))
-                    .collect()
-            }
-        };
+        let ids: Vec<u64> = self.scope_entry_ids(scope).collect();
+        let count = ids.len();
+        for id in ids {
+            self.retract_entry_by_id(id);
+        }
+        count
+    }
 
+    /// Explicitly retracts all stored entries asserted by `origin` in
+    /// deterministic entry insertion order (`O(k log n)` via the secondary
+    /// origin index, where `k` is the number of entries from `origin` and `n`
+    /// is the total number of stored entries), recording a
+    /// [`StoreChangeKind::Retracted`] change for each removed entry and
+    /// returning how many entries were removed.
+    ///
+    /// Intended for connection/session/supervisor disconnect teardown without
+    /// scanning unrelated entries in the store.
+    pub fn retract_origin(&mut self, origin: &Sc::Origin) -> usize {
+        let ids: Vec<u64> = self
+            .by_origin
+            .get(origin)
+            .map_or_else(Vec::new, |ids| ids.iter().copied().collect());
         let count = ids.len();
         for id in ids {
             self.retract_entry_by_id(id);
@@ -1129,18 +1327,23 @@ where
     ///
     /// Evaluates `predicate` against borrowed entry keys before mutating the
     /// store, avoiding snapshot/facet cloning and leaving store state untouched
-    /// if `predicate` panics. Useful for origin-disconnect teardown, composite
-    /// parent/subagent session teardown, and workspace-move cleanup.
+    /// if `predicate` panics. Useful for composite parent/subagent session
+    /// teardown and workspace-move cleanup. For single-origin disconnect
+    /// teardown, prefer [`Self::retract_origin`] (`O(k log n)`).
     pub fn retract_where<F>(&mut self, mut predicate: F) -> usize
     where
         F: FnMut(&SchemaEntryKey<Sc>) -> bool,
     {
-        let mut ids: Vec<u64> = self
-            .entries
+        let ids: Vec<u64> = self
+            .live_ids
             .iter()
-            .filter_map(|(&id, entry)| predicate(&entry.key).then_some(id))
+            .copied()
+            .filter(|id| {
+                self.entries
+                    .get(id)
+                    .is_some_and(|entry| predicate(&entry.key))
+            })
             .collect();
-        ids.sort_unstable();
 
         let count = ids.len();
         for id in ids {
@@ -1167,12 +1370,116 @@ where
         sequence
     }
 
+    /// Returns a zero-allocation borrowed [`EntryView`] for one stored entry
+    /// (`O(1)`).
+    #[must_use]
+    pub fn entry(&self, key: &SchemaEntryKey<Sc>) -> Option<EntryView<'_, Sc>> {
+        let entry_id = self.key_to_id.get(key)?;
+        self.entries.get(entry_id).map(EntryView::new)
+    }
+
+    /// Returns a zero-allocation borrowed [`EntryView`] for one stored entry
+    /// when the supplied visibility policy allows it (`O(1)`).
+    #[must_use]
+    pub fn entry_visible<P>(
+        &self,
+        key: &SchemaEntryKey<Sc>,
+        visibility: &P,
+    ) -> Option<EntryView<'_, Sc>>
+    where
+        P: VisibilityPolicy<Sc>,
+    {
+        let view = self.entry(key)?;
+        let context = VisibilityContext::new(view.address(), view.origin(), view.visibility());
+        visibility.allows(&context).then_some(view)
+    }
+
+    /// Returns a zero-allocation iterator of borrowed [`EntryView`]s matching
+    /// `scope` in deterministic entry insertion order.
+    ///
+    /// The returned iterator borrows only `self` and does not capture the
+    /// lifetime of `scope`.
+    pub fn entries_in_scope<'a>(
+        &'a self,
+        scope: &SchemaWatchScope<Sc>,
+    ) -> impl Iterator<Item = EntryView<'a, Sc>> + use<'a, Sc> {
+        self.scope_entry_ids(scope)
+            .filter_map(|id| self.entries.get(&id).map(EntryView::new))
+    }
+
+    /// Returns a zero-allocation iterator of visible borrowed [`EntryView`]s
+    /// matching `scope` in deterministic entry insertion order.
+    ///
+    /// The returned iterator borrows only `self` and `visibility` and does not
+    /// capture the lifetime of `scope`.
+    pub fn entries_in_scope_visible<'a, P>(
+        &'a self,
+        scope: &SchemaWatchScope<Sc>,
+        visibility: &'a P,
+    ) -> impl Iterator<Item = EntryView<'a, Sc>> + use<'a, Sc, P>
+    where
+        P: VisibilityPolicy<Sc>,
+    {
+        self.entries_in_scope(scope).filter(|view| {
+            let context = VisibilityContext::new(view.address(), view.origin(), view.visibility());
+            visibility.allows(&context)
+        })
+    }
+
+    /// Returns a zero-allocation iterator of borrowed [`EntryView`]s asserted
+    /// by `origin` in deterministic entry insertion order using the secondary
+    /// origin index.
+    ///
+    /// The returned iterator borrows only `self` and does not capture the
+    /// lifetime of `origin`.
+    pub fn entries_for_origin<'a>(
+        &'a self,
+        origin: &Sc::Origin,
+    ) -> impl Iterator<Item = EntryView<'a, Sc>> + use<'a, Sc> {
+        self.origin_entry_ids(origin)
+            .filter_map(|id| self.entries.get(&id).map(EntryView::new))
+    }
+
+    /// Returns a zero-allocation iterator of visible borrowed [`EntryView`]s
+    /// asserted by `origin` in deterministic entry insertion order using the
+    /// secondary origin index.
+    ///
+    /// The returned iterator borrows only `self` and `visibility` and does not
+    /// capture the lifetime of `origin`.
+    pub fn entries_for_origin_visible<'a, P>(
+        &'a self,
+        origin: &Sc::Origin,
+        visibility: &'a P,
+    ) -> impl Iterator<Item = EntryView<'a, Sc>> + use<'a, Sc, P>
+    where
+        P: VisibilityPolicy<Sc>,
+    {
+        self.entries_for_origin(origin).filter(|view| {
+            let context = VisibilityContext::new(view.address(), view.origin(), view.visibility());
+            visibility.allows(&context)
+        })
+    }
+
+    /// Returns a zero-allocation iterator of borrowed [`EntryView`]s for one
+    /// exact address across origins in deterministic entry insertion order.
+    ///
+    /// The returned iterator borrows only `self` and does not capture the
+    /// lifetime of `address`.
+    pub fn entries_for_address<'a>(
+        &'a self,
+        address: &SchemaAddress<Sc>,
+    ) -> impl Iterator<Item = EntryView<'a, Sc>> + use<'a, Sc> {
+        let ids = self
+            .by_address
+            .get(address)
+            .map_or(EntryIdIter::Empty, |set| EntryIdIter::Set(set.iter()));
+        ids.filter_map(|id| self.entries.get(&id).map(EntryView::new))
+    }
+
     /// Returns a materialized snapshot for one stored entry.
     #[must_use]
     pub fn snapshot(&self, key: &SchemaEntryKey<Sc>) -> Option<PresenceSnapshot<Sc>> {
-        let entry_id = self.key_to_id.get(key)?;
-        let entry = self.entries.get(entry_id)?;
-        Some(self.materialize_snapshot(&entry.key, &entry.state))
+        self.entry(key).map(|view| view.to_snapshot())
     }
 
     /// Returns a materialized snapshot for one stored entry when the supplied
@@ -1186,18 +1493,8 @@ where
     where
         P: VisibilityPolicy<Sc>,
     {
-        let entry_id = self.key_to_id.get(key)?;
-        let entry = self.entries.get(entry_id)?;
-        let context = VisibilityContext::new(
-            &entry.key.address,
-            &entry.key.origin,
-            &entry.state.visibility,
-        );
-        if visibility.allows(&context) {
-            Some(self.materialize_snapshot(&entry.key, &entry.state))
-        } else {
-            None
-        }
+        self.entry_visible(key, visibility)
+            .map(|view| view.to_snapshot())
     }
 
     /// Returns all stored snapshots for an addressed scope across origins.
@@ -1273,6 +1570,31 @@ where
         })
     }
 
+    /// Returns all stored snapshots asserted by `origin` in deterministic
+    /// entry insertion order using the secondary origin index.
+    #[must_use]
+    pub fn snapshots_for_origin(&self, origin: &Sc::Origin) -> Vec<PresenceSnapshot<Sc>> {
+        self.entries_for_origin(origin)
+            .map(|view| view.to_snapshot())
+            .collect()
+    }
+
+    /// Returns all visible stored snapshots asserted by `origin` in
+    /// deterministic entry insertion order using the secondary origin index.
+    #[must_use]
+    pub fn snapshots_for_origin_visible<P>(
+        &self,
+        origin: &Sc::Origin,
+        visibility: &P,
+    ) -> Vec<PresenceSnapshot<Sc>>
+    where
+        P: VisibilityPolicy<Sc>,
+    {
+        self.entries_for_origin_visible(origin, visibility)
+            .map(|view| view.to_snapshot())
+            .collect()
+    }
+
     /// Returns all stored snapshots matching `scope` in deterministic entry
     /// insertion order.
     ///
@@ -1281,29 +1603,9 @@ where
     /// bounded by callers when materializing baselines across large stores.
     #[must_use]
     pub fn snapshots_in_scope(&self, scope: &SchemaWatchScope<Sc>) -> Vec<PresenceSnapshot<Sc>> {
-        match scope {
-            WatchScope::All => {
-                let mut ids: Vec<u64> = self.entries.keys().copied().collect();
-                ids.sort_unstable();
-                self.materialize_ids(ids)
-            }
-            WatchScope::Context(context) => self.snapshots_in_context(context),
-            WatchScope::Subject(subject) => self.snapshots_for_subject(subject),
-            WatchScope::SubjectInContext { subject, context } => {
-                let Some(subject_ids) = self.by_subject.get(subject) else {
-                    return Vec::new();
-                };
-                let Some(context_ids) = self.by_context.get(context) else {
-                    return Vec::new();
-                };
-                let (smaller, larger) = if subject_ids.len() <= context_ids.len() {
-                    (subject_ids, context_ids)
-                } else {
-                    (context_ids, subject_ids)
-                };
-                self.materialize_ids(smaller.iter().copied().filter(|id| larger.contains(id)))
-            }
-        }
+        self.entries_in_scope(scope)
+            .map(|view| view.to_snapshot())
+            .collect()
     }
 
     /// Returns all visible stored snapshots matching `scope` in deterministic
@@ -1322,32 +1624,9 @@ where
     where
         P: VisibilityPolicy<Sc>,
     {
-        match scope {
-            WatchScope::All => {
-                let mut ids: Vec<u64> = self.entries.keys().copied().collect();
-                ids.sort_unstable();
-                self.materialize_ids_visible(ids, visibility)
-            }
-            WatchScope::Context(context) => self.snapshots_in_context_visible(context, visibility),
-            WatchScope::Subject(subject) => self.snapshots_for_subject_visible(subject, visibility),
-            WatchScope::SubjectInContext { subject, context } => {
-                let Some(subject_ids) = self.by_subject.get(subject) else {
-                    return Vec::new();
-                };
-                let Some(context_ids) = self.by_context.get(context) else {
-                    return Vec::new();
-                };
-                let (smaller, larger) = if subject_ids.len() <= context_ids.len() {
-                    (subject_ids, context_ids)
-                } else {
-                    (context_ids, subject_ids)
-                };
-                self.materialize_ids_visible(
-                    smaller.iter().copied().filter(|id| larger.contains(id)),
-                    visibility,
-                )
-            }
-        }
+        self.entries_in_scope_visible(scope, visibility)
+            .map(|view| view.to_snapshot())
+            .collect()
     }
 
     /// Returns a projected summary for one subject in a context using the
@@ -1584,14 +1863,12 @@ where
         P: SubjectProjectionPolicy<Sc>,
     {
         match scope {
-            WatchScope::All => {
-                let mut ids: Vec<u64> = self.entries.keys().copied().collect();
-                ids.sort_unstable();
-                group_snapshots_by_subject_and_context(self.materialize_sequenced_ids(ids))
-                    .into_iter()
-                    .map(|group| summarize_subject(group, policy))
-                    .collect()
-            }
+            WatchScope::All => group_snapshots_by_subject_and_context(
+                self.materialize_sequenced_ids(self.live_ids.iter().copied()),
+            )
+            .into_iter()
+            .map(|group| summarize_subject(group, policy))
+            .collect(),
             WatchScope::Context(context) => {
                 self.subject_summaries_in_context_with_policy(context, policy)
             }
@@ -1642,16 +1919,12 @@ where
         PP: SubjectProjectionPolicy<Sc>,
     {
         match scope {
-            WatchScope::All => {
-                let mut ids: Vec<u64> = self.entries.keys().copied().collect();
-                ids.sort_unstable();
-                group_snapshots_by_subject_and_context(
-                    self.materialize_sequenced_ids_visible(ids, visibility),
-                )
-                .into_iter()
-                .map(|group| summarize_subject(group, policy))
-                .collect()
-            }
+            WatchScope::All => group_snapshots_by_subject_and_context(
+                self.materialize_sequenced_ids_visible(self.live_ids.iter().copied(), visibility),
+            )
+            .into_iter()
+            .map(|group| summarize_subject(group, policy))
+            .collect(),
             WatchScope::Context(context) => {
                 self.subject_summaries_in_context_visible_with_policy(context, visibility, policy)
             }
@@ -1721,6 +1994,8 @@ where
         insert_bucket(&mut self.by_context, key.address.context.clone(), id);
         insert_bucket(&mut self.by_subject, key.address.subject.clone(), id);
         insert_bucket(&mut self.by_address, key.address.clone(), id);
+        insert_bucket(&mut self.by_origin, key.origin.clone(), id);
+        self.live_ids.insert(id);
         self.key_to_id.insert(key.clone(), id);
         self.entries.insert(
             id,
@@ -1730,6 +2005,42 @@ where
                 schema: PhantomData,
             },
         );
+    }
+
+    fn scope_entry_ids(&self, scope: &SchemaWatchScope<Sc>) -> EntryIdIter<'_> {
+        match scope {
+            WatchScope::All => EntryIdIter::Set(self.live_ids.iter()),
+            WatchScope::Context(context) => self
+                .by_context
+                .get(context)
+                .map_or(EntryIdIter::Empty, |ids| EntryIdIter::Set(ids.iter())),
+            WatchScope::Subject(subject) => self
+                .by_subject
+                .get(subject)
+                .map_or(EntryIdIter::Empty, |ids| EntryIdIter::Set(ids.iter())),
+            WatchScope::SubjectInContext { subject, context } => {
+                let (Some(subject_ids), Some(context_ids)) =
+                    (self.by_subject.get(subject), self.by_context.get(context))
+                else {
+                    return EntryIdIter::Empty;
+                };
+                let (smaller, larger) = if subject_ids.len() <= context_ids.len() {
+                    (subject_ids, context_ids)
+                } else {
+                    (context_ids, subject_ids)
+                };
+                EntryIdIter::Intersection {
+                    smaller: smaller.iter(),
+                    larger,
+                }
+            }
+        }
+    }
+
+    fn origin_entry_ids(&self, origin: &Sc::Origin) -> EntryIdIter<'_> {
+        self.by_origin
+            .get(origin)
+            .map_or(EntryIdIter::Empty, |ids| EntryIdIter::Set(ids.iter()))
     }
 
     fn update_expiry_index(&mut self, id: u64, old_expiry: Expiry, new_expiry: Expiry) {
@@ -1749,10 +2060,12 @@ where
             .entries
             .remove(&id)
             .expect("indexed entry id should still exist during removal");
+        self.live_ids.remove(&id);
         self.key_to_id.remove(&removed.key);
         remove_bucket(&mut self.by_context, &removed.key.address.context, id);
         remove_bucket(&mut self.by_subject, &removed.key.address.subject, id);
         remove_bucket(&mut self.by_address, &removed.key.address, id);
+        remove_bucket(&mut self.by_origin, &removed.key.origin, id);
         if let Expiry::At(deadline) = removed.state.expiry {
             self.by_expiry.remove(&(deadline, id));
         }
@@ -5070,6 +5383,9 @@ mod tests {
 
         assert_eq!(store.stats(), stats_before);
         assert_eq!(store.len(), 3);
+        assert_eq!(store.entries_in_scope(&WatchScope::All).count(), 3);
+        assert_eq!(store.len_for_origin(&100), 2);
+        assert_eq!(store.len_for_origin(&200), 1);
         assert_eq!(store.snapshots_in_context(&10), snapshots_before);
         assert_eq!(store.last_sequence(), 3);
         assert_eq!(store.next_expiry(), Some(Timestamp::new(100)));
@@ -5207,5 +5523,206 @@ mod tests {
         });
         assert_eq!(exact.len(), 1);
         assert_eq!(exact[0].activity, Some(Activity::Editing));
+    }
+
+    #[test]
+    fn by_origin_index_and_zero_allocation_entry_views_stay_consistent() {
+        let mut store = InMemoryStore::<LabelDemoSchema>::new();
+        let public_only =
+            by_visibility_label(|vis: &Visibility<&'static str>| matches!(vis, Visibility::Public));
+
+        let addr_1 = PresenceAddress::new(1_u64, 10_u64, Some(1));
+        let addr_2 = PresenceAddress::new(2_u64, 10_u64, Some(2));
+        let addr_3 = PresenceAddress::new(1_u64, 20_u64, Some(3));
+
+        // Origin 100 asserts two entries (one public, one private) across contexts.
+        let _ = store.publish(
+            PresenceUpdate::new(
+                addr_1.clone(),
+                100,
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::At(Timestamp::new(60)),
+            )
+            .set_availability(Availability::Available)
+            .set_activity(Activity::Editing)
+            .set_last_seen(Timestamp::new(9))
+            .set_extension(DemoFacet::Focus(42)),
+        );
+        let _ = store.publish(
+            PresenceUpdate::new(
+                addr_3.clone(),
+                100,
+                Visibility::Private,
+                Timestamp::new(15),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Acting),
+        );
+        // Origin 200 asserts one public entry at addr_1 and one at addr_2.
+        let _ = store.publish(
+            PresenceUpdate::new(
+                addr_1.clone(),
+                200,
+                Visibility::Public,
+                Timestamp::new(12),
+                Expiry::Never,
+            )
+            .set_activity(Activity::Observing),
+        );
+        let _ = store.publish(
+            PresenceUpdate::new(
+                addr_2.clone(),
+                200,
+                Visibility::Public,
+                Timestamp::new(14),
+                Expiry::Never,
+            )
+            .set_availability(Availability::Busy),
+        );
+
+        assert_eq!(store.len_for_origin(&100), 2);
+        assert_eq!(store.len_for_origin(&200), 2);
+        assert_eq!(store.len_for_origin(&999), 0);
+
+        // Borrowed single-entry lookup matches owned snapshot without cloning.
+        let key_1 = PresenceEntryKey::new(addr_1.clone(), 100);
+        let view = store.entry(&key_1).expect("entry should exist");
+        assert_eq!(view.key(), &key_1);
+        assert_eq!(view.address(), &addr_1);
+        assert_eq!(view.origin(), &100);
+        assert_eq!(view.visibility(), &Visibility::Public);
+        assert_eq!(view.observed_at(), Timestamp::new(10));
+        assert_eq!(view.expiry(), Expiry::At(Timestamp::new(60)));
+        assert!(!view.is_expired_by(Timestamp::new(59)));
+        assert!(view.is_expired_by(Timestamp::new(60)));
+        assert_eq!(view.availability(), Some(Availability::Available));
+        assert_eq!(view.activity(), Some(Activity::Editing));
+        assert_eq!(view.last_seen(), Some(Timestamp::new(9)));
+        assert_eq!(
+            view.extension_facet(&DemoFacetKind::Focus),
+            Some(&DemoFacet::Focus(42))
+        );
+        assert_eq!(view.extension_facets().count(), 1);
+        assert_eq!(view.facet_count(), 4);
+        assert_eq!(view.to_snapshot(), store.snapshot(&key_1).unwrap());
+
+        // Visibility-filtered single-entry and origin/address/scope iterators.
+        let key_3 = PresenceEntryKey::new(addr_3.clone(), 100);
+        assert!(store.entry(&key_3).is_some());
+        assert!(store.entry_visible(&key_3, &public_only).is_none());
+
+        assert_eq!(store.entries_for_address(&addr_1).count(), 2);
+        assert_eq!(store.entries_for_origin(&100).count(), 2);
+        assert_eq!(
+            store.entries_for_origin_visible(&100, &public_only).count(),
+            1
+        );
+        assert_eq!(store.snapshots_for_origin(&100).len(), 2);
+        assert_eq!(
+            store.snapshots_for_origin_visible(&100, &public_only).len(),
+            1
+        );
+        assert_eq!(store.entries_in_scope(&WatchScope::All).count(), 4);
+        assert_eq!(
+            store
+                .entries_in_scope_visible(&WatchScope::All, &public_only)
+                .count(),
+            3
+        );
+        assert_eq!(
+            store
+                .entries_in_scope(&WatchScope::SubjectInContext {
+                    subject: 1,
+                    context: 10
+                })
+                .count(),
+            2
+        );
+
+        // Indexed disconnect teardown removes only origin 100's entries
+        // in deterministic insertion order and prunes its bucket.
+        let before = store.last_sequence();
+        assert_eq!(store.retract_origin(&100), 2);
+        assert_eq!(store.len_for_origin(&100), 0);
+        assert_eq!(store.len_for_origin(&200), 2);
+        assert_eq!(store.retract_origin(&100), 0);
+
+        let changes = store
+            .changes_since(before)
+            .expect("origin retractions should be retained");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].address(), &addr_1);
+        assert_eq!(changes[1].address(), &addr_3);
+        assert!(changes.iter().all(StoreChange::is_removal));
+    }
+
+    #[test]
+    fn borrowed_iterators_do_not_capture_temporary_query_arguments() {
+        use alloc::string::String;
+
+        type OwnedSchema = Schema<String, String, String, String, String, DemoFacet>;
+
+        fn collect_extensions<'a>(
+            view: super::EntryView<'a, OwnedSchema>,
+        ) -> impl Iterator<Item = &'a DemoFacet> + use<'a> {
+            // Returning `view.extension_facets()` by value requires the iterator
+            // to borrow only `'a`, not the local `view` binding.
+            view.extension_facets()
+        }
+
+        let mut store = InMemoryStore::<OwnedSchema>::new();
+        let _ = store.publish(
+            PresenceUpdate::new(
+                PresenceAddress::new(
+                    String::from("alice"),
+                    String::from("workspace"),
+                    Some(String::from("src/lib.rs")),
+                ),
+                String::from("agent-1"),
+                Visibility::Public,
+                Timestamp::new(10),
+                Expiry::Never,
+            )
+            .set_extension(DemoFacet::Focus(7)),
+        );
+        let public_only =
+            by_visibility_label(|vis: &Visibility<String>| matches!(vis, Visibility::Public));
+
+        // Each iterator must outlive the temporary query argument passed by reference.
+        let scoped = store.entries_in_scope(&WatchScope::Context(String::from("workspace")));
+        assert_eq!(scoped.count(), 1);
+
+        let scoped_visible = store.entries_in_scope_visible(
+            &WatchScope::Context(String::from("workspace")),
+            &public_only,
+        );
+        assert_eq!(scoped_visible.count(), 1);
+
+        let by_origin = store.entries_for_origin(&String::from("agent-1"));
+        assert_eq!(by_origin.count(), 1);
+
+        let by_origin_visible =
+            store.entries_for_origin_visible(&String::from("agent-1"), &public_only);
+        assert_eq!(by_origin_visible.count(), 1);
+
+        let by_address = store.entries_for_address(&PresenceAddress::new(
+            String::from("alice"),
+            String::from("workspace"),
+            Some(String::from("src/lib.rs")),
+        ));
+        assert_eq!(by_address.count(), 1);
+
+        let view = store
+            .entry(&PresenceEntryKey::new(
+                PresenceAddress::new(
+                    String::from("alice"),
+                    String::from("workspace"),
+                    Some(String::from("src/lib.rs")),
+                ),
+                String::from("agent-1"),
+            ))
+            .expect("entry should exist");
+        assert_eq!(collect_extensions(view).count(), 1);
     }
 }

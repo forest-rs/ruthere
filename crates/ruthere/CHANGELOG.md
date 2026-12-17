@@ -14,6 +14,14 @@ The latest release notes for `ruthere` are for [0.1.0](#010-2026-12-15).
 
 ### Added
 
+- Add `EntryView` and zero-allocation borrowed iterators (`entry`,
+  `entry_visible`, `entries_in_scope`, `entries_in_scope_visible`,
+  `entries_for_origin`, `entries_for_origin_visible` and `entries_for_address`)
+  on `InMemoryStore`.
+- Index stored entries by origin, adding `len_for_origin`,
+  `snapshots_for_origin`, `snapshots_for_origin_visible` and `retract_origin`
+  on `InMemoryStore` (with `len_for_origin` and `retract_origin` forwarded on
+  `PresenceServer`).
 - Add bulk retraction (`retract_scope` and panic-safe `retract_where`),
   zero-clone `contains_key` and `len_in_scope`, and scoped subject summaries
   (`subject_summaries_in_scope*`) on `InMemoryStore` (with `contains_key`,
