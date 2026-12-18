@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 /// Point-in-time diagnostic gauges and cumulative lifecycle counters for an
-/// [`crate::InMemoryStore`].
+/// [`InMemoryStore`](crate::InMemoryStore).
 ///
-/// Obtained from [`crate::InMemoryStore::stats`], [`crate::PresenceServer::stats`],
+/// Obtained from [`InMemoryStore::stats`](crate::InMemoryStore::stats),
+/// [`PresenceServer::stats`](crate::PresenceServer::stats),
 /// or `ruthere_wire::watch::WatchHost::stats`. Computing `StoreStats` is `O(1)`
 /// and allocation-free: live gauges read current index sizes directly
 /// immediately after each mutation, while cumulative counters are maintained

@@ -43,7 +43,7 @@ where
     pub origin: Sc::Origin,
     /// Visibility label carried by the update.
     pub visibility: WireVisibility<Sc::Visibility>,
-    /// Observation timestamp in the negotiated [`crate::ClockDomain`].
+    /// Observation timestamp in the negotiated [`ClockDomain`](crate::ClockDomain).
     pub observed_at: WireTimestamp,
     /// Expiry attached to the update.
     pub expiry: WireExpiry,
@@ -202,7 +202,7 @@ where
 ///
 /// When transmitted to remote watchers, [`Self::expiry`] is informational
 /// server-clock metadata only; remote consumers must rely on server-emitted
-/// [`crate::v1::WireChangeKind::Expired`] events rather than local TTL timers.
+/// [`WireChangeKind::Expired`](crate::v1::WireChangeKind::Expired) events rather than local TTL timers.
 #[derive(Serialize, Deserialize)]
 #[serde(bound(
     serialize = "Sc::Subject: Serialize, Sc::Context: Serialize, Sc::Resource: Serialize, Sc::Origin: Serialize, Sc::Visibility: Serialize, Sc::Extension: WireExtension",

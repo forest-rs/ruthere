@@ -85,7 +85,7 @@ pub type WireSchemaWatchScope<Sc> =
 /// Server-issued opaque token binding a watch stream to one logical
 /// `(observer, scope, visibility policy revision)` view.
 ///
-/// Issued by [`crate::watch::WatchHost::view_token`] and carried inside
+/// Issued by [`WatchHost::view_token`](crate::watch::WatchHost::view_token) and carried inside
 /// [`WatchPosition::view`]. Pairing `ViewToken` with the server `epoch` and
 /// store `sequence` guarantees that a disconnected client whose permissions
 /// narrowed or widened—or whose scope changed—cannot silently resume a stale
@@ -113,9 +113,9 @@ impl ViewToken {
 /// Restart- and policy-safe cursor position exchanged across a process
 /// boundary.
 ///
-/// Produced by [`crate::watch::WatchHost::position_for`],
+/// Produced by [`WatchHost::position_for`](crate::watch::WatchHost::position_for),
 /// [`WireBaseline::position`], and [`WireDeltaBatch::to`]; inspected on the
-/// client via [`crate::watch::RemoteReplica::position`] and echoed back in
+/// client via [`RemoteReplica::position`](crate::watch::RemoteReplica::position) and echoed back in
 /// [`WireWatchRequest::Resume`]. Pairing the store's monotonic `sequence` with
 /// a server-instance `epoch` and a server-issued [`ViewToken`] prevents a
 /// reconnecting client from resuming across server restarts or across observer
@@ -170,7 +170,7 @@ pub enum ResyncReason {
         last_sequence: u64,
     },
     /// Client-side sequence discontinuity detected by
-    /// [`crate::watch::RemoteReplica`]: an incoming [`WireDeltaBatch`] began
+    /// [`RemoteReplica`](crate::watch::RemoteReplica): an incoming [`WireDeltaBatch`] began
     /// strictly after the replica's current sequence
     /// (`received_from > expected_sequence`), indicating a missed or dropped
     /// intervening batch rather than an authoritative server compaction gap.
@@ -1163,12 +1163,14 @@ where
 /// Server-to-watcher stream event for incremental presence replication and
 /// resynchronization.
 ///
-/// Produced by [`crate::watch::WatchHost::handle_request`],
-/// [`crate::watch::WatchHost::poll`], and
-/// [`crate::watch::WatchHost::invalidate_session`], optionally buffered per
-/// subscriber in [`crate::watch::BoundedWatchQueue`], and consumed on the
-/// client by [`crate::watch::RemoteReplica::apply_event`] (or automatically
-/// via [`crate::watch::AsyncWatcher::step`]).
+/// Produced by [`WatchHost::handle_request`](crate::watch::WatchHost::handle_request),
+/// [`WatchHost::poll`](crate::watch::WatchHost::poll),
+/// [`WatchHost::poll_changed`](crate::watch::WatchHost::poll_changed) and
+/// [`WatchHost::invalidate_session`](crate::watch::WatchHost::invalidate_session).
+/// Servers can buffer events per subscriber in a
+/// [`BoundedWatchQueue`](crate::watch::BoundedWatchQueue). Clients apply events with
+/// [`RemoteReplica::apply_event`](crate::watch::RemoteReplica::apply_event)
+/// or [`AsyncWatcher::step`](crate::watch::AsyncWatcher::step).
 #[derive(Serialize, Deserialize)]
 #[serde(bound(
     serialize = "Sc::Subject: Serialize, Sc::Context: Serialize, Sc::Resource: Serialize, Sc::Origin: Serialize, Sc::Visibility: Serialize, Sc::Extension: WireExtension",
@@ -1314,9 +1316,10 @@ where
 
 /// Watcher-to-server subscription or resume request.
 ///
-/// Constructed on the client by [`crate::watch::RemoteReplica::begin_request`]
-/// (or automatically inside [`crate::watch::AsyncWatcher::step`]) and handled
-/// on the server by [`crate::watch::WatchHost::handle_request`].
+/// Constructed on the client by
+/// [`RemoteReplica::begin_request`](crate::watch::RemoteReplica::begin_request)
+/// (or automatically inside [`AsyncWatcher::step`](crate::watch::AsyncWatcher::step)) and handled
+/// on the server by [`WatchHost::handle_request`](crate::watch::WatchHost::handle_request).
 ///
 /// Notice that `WireWatchRequest` intentionally omits observer identity and
 /// visibility policy: those belong to the server's authenticated session layer,

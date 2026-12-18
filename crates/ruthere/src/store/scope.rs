@@ -11,14 +11,14 @@ pub type SchemaWatchScope<Sc> =
 /// of subjects or contexts.
 ///
 /// Pass a `WatchScope` (or [`SchemaWatchScope`]) to
-/// [`crate::InMemoryStore::snapshots_in_scope*`](crate::InMemoryStore::snapshots_in_scope),
-/// `changes_since_*_scoped*`, [`crate::WatcherCursor::poll*_scoped*`](crate::WatcherCursor::poll_scoped),
-/// [`crate::PresenceServer::poll*_scoped*`](crate::PresenceServer::poll_scoped),
+/// [`InMemoryStore::snapshots_in_scope*`](crate::InMemoryStore::snapshots_in_scope),
+/// `changes_since_*_scoped*`, [`WatcherCursor::poll*_scoped*`](crate::WatcherCursor::poll_scoped),
+/// [`PresenceServer::poll*_scoped*`](crate::PresenceServer::poll_scoped),
 /// or `ruthere_wire::watch::AsyncWatcher::new`.
 ///
-/// `WatchScope` composes orthogonally with [`crate::VisibilityPolicy`]: a
+/// `WatchScope` composes orthogonally with [`VisibilityPolicy`](crate::VisibilityPolicy): a
 /// watcher receives only changes that satisfy both its scope and its
-/// visibility policy, while still advancing its [`crate::WatcherCursor`] to
+/// visibility policy, while still advancing its [`WatcherCursor`](crate::WatcherCursor) to
 /// the store's sequence tail so out-of-scope compaction does not force
 /// spurious resyncs.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]

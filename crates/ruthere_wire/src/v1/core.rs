@@ -13,7 +13,7 @@ use crate::WireExtension;
 /// Portable wire representation of [`ruthere_core::Timestamp`].
 ///
 /// Serializes transparently as a raw `u64`. Peers establish the meaning of
-/// timestamps via [`crate::ClockDomain`].
+/// timestamps via [`ClockDomain`](crate::ClockDomain).
 #[derive(
     Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
 )]

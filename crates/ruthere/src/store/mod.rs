@@ -62,7 +62,7 @@ pub enum RefreshPolicy {
 }
 
 /// Outcome returned by [`InMemoryStore::publish`] (and
-/// [`crate::PresenceServer::receive`]) for one [`PresenceUpdate`].
+/// [`PresenceServer::receive`](crate::PresenceServer::receive)) for one [`PresenceUpdate`].
 ///
 /// Separating recorded transitions from liveness-only refreshes and stale
 /// observations lets callers wake watchers only on [`Self::Recorded`], keep
@@ -704,8 +704,8 @@ struct StoreCounters {
 /// and a retained change log.
 ///
 /// Use `InMemoryStore` directly when you own presence state in-process, or
-/// wrap it in [`crate::PresenceServer`] when you want the narrower
-/// [`crate::PresenceIngress`] / [`crate::PresenceWatch`] server seam.
+/// wrap it in [`PresenceServer`](crate::PresenceServer) when you want the narrower
+/// [`PresenceIngress`](crate::PresenceIngress) / [`PresenceWatch`](crate::PresenceWatch) server seam.
 ///
 /// # Method Groups
 ///
@@ -2569,9 +2569,9 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::{
-        InMemoryStore, PresenceEntryKey, PublishOutcome, RetainedStatus, StoreChange,
-        StoreChangeKind, StoreExpired, StoreHidden, StoreRetracted, SubjectPresenceSummary,
-        VisibilityContext, WatchScope, WatcherCursor, by_visibility_label,
+        InMemoryStore, PresenceEntryKey, PublishOutcome, RefreshPolicy, RetainedStatus,
+        StoreChange, StoreChangeKind, StoreExpired, StoreHidden, StoreRetracted,
+        SubjectPresenceSummary, VisibilityContext, WatchScope, WatcherCursor, by_visibility_label,
     };
     use ruthere_core::{
         Activity, Availability, Expiry, ExtensionFacet, PresenceAddress, PresenceFacet,
@@ -4643,7 +4643,7 @@ mod tests {
     #[test]
     fn sequenced_heartbeat_preserves_semantic_ranking_and_canonical_fields() {
         let mut store =
-            InMemoryStore::<UnitSchema>::new().with_refresh_policy(super::RefreshPolicy::Record);
+            InMemoryStore::<UnitSchema>::new().with_refresh_policy(RefreshPolicy::Record);
         let report = |origin, time| {
             PresenceUpdate::new(
                 PresenceAddress::new(1, 42, Some(origin)),

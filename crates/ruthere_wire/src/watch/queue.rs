@@ -67,8 +67,8 @@ enum QueueState {
 ///   [`WireWatchEvent::ResyncRequired`] carrying [`ResyncReason::SlowConsumer`]
 ///   at the latest observed `generation` and [`WatchPosition`], and suppresses
 ///   further deltas for that generation until a strictly newer subscription
-///   generation arrives (matching [`super::RemoteReplica::invalidate`] and
-///   [`super::RemoteReplica::begin_request`]).
+///   generation arrives (matching [`RemoteReplica::invalidate`](super::RemoteReplica::invalidate) and
+///   [`RemoteReplica::begin_request`](super::RemoteReplica::begin_request)).
 pub struct BoundedWatchQueue<Sc>
 where
     Sc: PresenceSchema,

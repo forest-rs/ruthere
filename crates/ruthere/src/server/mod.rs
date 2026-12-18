@@ -3,7 +3,7 @@
 
 //! Process-local server seam for `ruthere`.
 //!
-//! [`PresenceServer`] wraps [`crate::InMemoryStore`] behind a compact ingest
+//! [`PresenceServer`] wraps [`InMemoryStore`] behind a compact ingest
 //! and watcher-polling facade (`receive`, `retract`, `expire`,
 //! `compact_changes_through`, `watcher_cursor*`, and `poll*`) while exposing
 //! read-only snapshot and projection queries via [`PresenceServer::store`]. It
@@ -13,13 +13,14 @@
 //! consumers via the narrow [`PresenceIngress`] and [`PresenceWatch`] traits,
 //! or when wrapping local state in `ruthere_wire::watch::WatchHost` for
 //! cross-process replication. For simpler single-owner apps, using
-//! [`crate::InMemoryStore`] directly is equally idiomatic.
+//! [`InMemoryStore`] directly is equally idiomatic.
 
 use alloc::vec::Vec;
 use core::fmt::{self, Debug};
 
 use ruthere_core::{PresenceSchema, PresenceUpdate, Timestamp};
 
+use crate::RefreshPolicy;
 use crate::store::{
     InMemoryStore, PublishOutcome, RetainedChanges, RetainedStatus, SchemaEntryKey,
     SchemaWatchScope, StoreStats, VisibilityPolicy, WatcherCursor,
@@ -89,7 +90,7 @@ where
     /// Sets the store policy for future liveness-only publications.
     /// The default coalesces refreshes.
     #[must_use]
-    pub fn with_refresh_policy(mut self, policy: crate::RefreshPolicy) -> Self {
+    pub fn with_refresh_policy(mut self, policy: RefreshPolicy) -> Self {
         self.store = self.store.with_refresh_policy(policy);
         self
     }
@@ -97,7 +98,7 @@ where
     /// Returns the active policy for liveness-only updates.
     /// See [`Self::with_refresh_policy`] to change it.
     #[must_use]
-    pub const fn refresh_policy(&self) -> crate::RefreshPolicy {
+    pub const fn refresh_policy(&self) -> RefreshPolicy {
         self.store.refresh_policy()
     }
 

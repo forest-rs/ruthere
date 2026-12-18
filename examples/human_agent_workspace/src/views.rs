@@ -215,7 +215,8 @@ pub(crate) struct StallAlert {
 ///
 /// Flags agents when:
 /// - a live `Supervisor` snapshot asserts [`AttentionState::Stalled`],
-/// - a live `Supervisor` snapshot reports a [`crate::schema::WorkspaceFacet::ToolWait`]
+/// - a live `Supervisor` snapshot reports a
+///   [`WorkspaceFacet::ToolWait`](crate::schema::WorkspaceFacet::ToolWait)
 ///   whose elapsed duration at `now` is at least `tool_wait_threshold`, or
 /// - a live `AgentSelf` snapshot claims active work (`Acting`, `Editing`, or
 ///   [`AttentionState::Working`]) while no live `Supervisor` entry exists for
