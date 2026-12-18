@@ -17,6 +17,8 @@
 //!   [`crate::v1::WireBaseline`] captures, bounded
 //!   [`crate::v1::WireDeltaBatch`] polls, and
 //!   [`crate::v1::WireWatchEvent::ResyncRequired`] responses.
+//! - [`WatchDeliveryCursor`] lets [`WatchHost::poll_changed`] skip empty
+//!   deliveries while safely compacting filtered history.
 //! - [`BoundedWatchQueue`]: per-subscriber bounded push buffer that collapses
 //!   overflow into [`crate::v1::ResyncReason::SlowConsumer`] and drops
 //!   unanchored deltas until a replacement baseline on a newer generation is
@@ -139,6 +141,6 @@ mod replica;
 mod tests;
 
 pub use async_watch::{AsyncWatcher, WatchDriverError, WatchStepOutcome, WatchTransport};
-pub use host::WatchHost;
+pub use host::{WatchDeliveryCursor, WatchHost};
 pub use queue::{BoundedWatchQueue, QueuePushOutcome};
 pub use replica::{ApplyOutcome, RemoteReplica, ReplicaError, ReplicaState, ReplicaStats};
