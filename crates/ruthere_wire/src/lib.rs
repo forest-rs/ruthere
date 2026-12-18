@@ -70,7 +70,7 @@
 //!   deserialization.
 //! - **Server-authoritative expiry:** [`v1::WireBaseline`] and
 //!   [`v1::WireSnapshot`] carry `expiry` as informational server-clock metadata
-//!   only. Because `ruthere::InMemoryStore` coalesces liveness-only heartbeats
+//!   only. Because `ruthere::InMemoryStore` coalesces heartbeats by default
 //!   without advancing the retained sequence, remote consumers must rely on
 //!   server [`v1::WireChangeKind::Expired`] events or baseline replacement
 //!   rather than running local TTL eviction timers.

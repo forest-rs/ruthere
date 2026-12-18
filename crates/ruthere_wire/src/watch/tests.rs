@@ -2189,3 +2189,48 @@ fn async_watcher_step_with_changes_reports_exact_applied_changes() {
     assert_eq!(outcome4, WatchStepOutcome::StreamClosed);
     assert!(changes4.is_empty());
 }
+
+#[test]
+fn recorded_refresh_updates_replica_clocks_without_replaying_facets() {
+    let mut host = WatchHost::<TestSchema>::new(9, ClockDomain::MonotonicMillis)
+        .with_refresh_policy(ruthere::RefreshPolicy::Record);
+    let report = |t| {
+        PresenceUpdate::new(
+            PresenceAddress::new("a".into(), "b".into(), None),
+            1,
+            Visibility::Public,
+            Timestamp::new(t),
+            Expiry::At(Timestamp::new(t + 10)),
+        )
+        .set_activity(Activity::Acting)
+    };
+    let scope = WatchScope::All;
+    let visible = by_visibility_label(|_: &Visibility<String>| true);
+    let mut replica = RemoteReplica::<TestSchema>::new();
+    host.try_receive(report(1)).unwrap();
+    let request = replica.begin_request(&scope);
+    let first = host.handle_request(&request, &(), &visible).unwrap();
+    replica.apply_event(first, &host.limits()).unwrap();
+    let pos = replica.position().unwrap();
+    host.try_receive(report(4).set_last_seen(Timestamp::new(4)))
+        .unwrap();
+    host.try_receive(report(6)).unwrap();
+    let delta = host
+        .poll(replica.generation(), &scope, &(), &visible, pos)
+        .unwrap();
+    let (_, changes) = replica
+        .apply_event_with_changes(delta.clone(), &host.limits())
+        .unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(
+        replica.snapshots(),
+        host.server().store().snapshots_in_scope(&scope)
+    );
+    assert_eq!(replica.snapshots()[0].last_seen(), Some(Timestamp::new(4)));
+    assert_eq!(
+        replica.apply_event(delta, &host.limits()).unwrap(),
+        ApplyOutcome::DuplicateIgnored
+    );
+    assert_eq!(host.expire(Timestamp::new(11)), 0);
+    assert_eq!(host.expire(Timestamp::new(16)), 1);
+}

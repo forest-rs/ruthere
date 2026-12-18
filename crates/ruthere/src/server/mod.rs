@@ -86,6 +86,14 @@ where
         Self::default()
     }
 
+    /// Sets the store policy for future liveness-only publications.
+    /// The default coalesces refreshes.
+    #[must_use]
+    pub fn with_refresh_policy(mut self, policy: crate::RefreshPolicy) -> Self {
+        self.store = self.store.with_refresh_policy(policy);
+        self
+    }
+
     /// Returns the number of stored entries.
     #[must_use]
     pub fn len(&self) -> usize {

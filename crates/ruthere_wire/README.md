@@ -20,7 +20,13 @@ protocol versioning, and remote replication concerns.
   dependencies) server/client replication primitives — `WatchHost`,
   `BoundedWatchQueue`, `RemoteReplica`, `WatchTransport`, and `AsyncWatcher` —
   supporting native and WASM consumers with server-authoritative expiry
-  (preserving heartbeat coalescing).
+  (preserving heartbeat coalescing by default).
+
+For a dashboard showing time since the latest report, opt into
+`WatchHost::with_refresh_policy(ruthere::RefreshPolicy::Record)`. Each
+heartbeat advances the sequence and uses one retained change. Replicas
+receive updated timestamps through the same v1 delta stream. A notification
+consumer should compare the facts it displays before raising another alert.
 
 ## Example
 

@@ -92,6 +92,16 @@ where
         }
     }
 
+    /// Configures whether future heartbeats advance the replicated sequence.
+    /// [`ruthere::RefreshPolicy::Record`] sends ordinary v1 publications so
+    /// replicas can display accurate ages. Expiry remains server-authoritative.
+    /// The default coalesces refreshes without adding traffic.
+    #[must_use]
+    pub fn with_refresh_policy(mut self, policy: ruthere::RefreshPolicy) -> Self {
+        self.server = self.server.with_refresh_policy(policy);
+        self
+    }
+
     /// Configures the [`WireLimits`] enforced when producing baselines and
     /// chunking incremental delta batches.
     #[must_use]
