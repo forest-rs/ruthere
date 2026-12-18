@@ -2234,3 +2234,129 @@ fn recorded_refresh_updates_replica_clocks_without_replaying_facets() {
     assert_eq!(host.expire(Timestamp::new(11)), 0);
     assert_eq!(host.expire(Timestamp::new(16)), 1);
 }
+
+#[test]
+fn delivery_cursor_bridges_only_scanned_empty_ranges_across_compaction() {
+    let mut host =
+        WatchHost::<TestSchema>::new(7, ClockDomain::UnixMillis).with_limits(WireLimits {
+            max_changes_per_batch: 1,
+            ..WireLimits::default()
+        });
+    let scope = WatchScope::Context("room".to_string());
+    let public = by_visibility_label(|v: &Visibility<String>| matches!(v, Visibility::Public));
+    let mut replica = RemoteReplica::new();
+    let request = replica.begin_request(&scope);
+    let event = host.handle_request(&request, &1, &public).unwrap();
+    replica.apply_event(event, &host.limits()).unwrap();
+    let start = replica.position().unwrap();
+    let mut cursor = super::WatchDeliveryCursor::new(replica.generation(), start);
+
+    let update = |room: &str, id: u64, visibility| {
+        PresenceUpdate::new(
+            PresenceAddress::new("alice".into(), room.to_string(), Some(id)),
+            1,
+            visibility,
+            Timestamp::new(id),
+            Expiry::Never,
+        )
+        .set_activity(Activity::Editing)
+    };
+    host.receive(update("other", 1, Visibility::Public));
+    host.receive(update("room", 2, Visibility::Private));
+    assert!(
+        host.poll_changed(&mut cursor, &scope, &1, &public)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cursor.emitted_position(), start);
+    assert_eq!(cursor.scanned_position().sequence, 2);
+    host.discard_changes();
+
+    host.receive(update("room", 3, Visibility::Public));
+    host.receive(update("room", 4, Visibility::Public));
+    for sequence in [3, 4] {
+        let event = host
+            .poll_changed(&mut cursor, &scope, &1, &public)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.scanned_position().sequence, sequence);
+        assert_eq!(cursor.scanned_position(), cursor.emitted_position());
+        assert!(matches!(
+            replica.apply_event(event, &host.limits()).unwrap(),
+            ApplyOutcome::DeltaApplied {
+                applied_changes: 1,
+                ..
+            }
+        ));
+        assert_eq!(replica.position(), Some(cursor.emitted_position()));
+    }
+    assert_eq!(replica.len(), 2);
+    host.receive(update("other", 5, Visibility::Public));
+    assert!(
+        host.poll_changed(&mut cursor, &scope, &1, &public)
+            .unwrap()
+            .is_none()
+    );
+    let checkpoint = cursor;
+    assert!(matches!(
+        host.poll_changed(&mut cursor, &scope, &2, &public).unwrap(),
+        Some(WireWatchEvent::ResyncRequired {
+            reason: ResyncReason::ScopeOrPolicyChanged,
+            ..
+        })
+    ));
+    assert_eq!(cursor, checkpoint);
+    host.receive(update("room", 6, Visibility::Public));
+    host.discard_changes();
+    assert!(matches!(
+        host.poll_changed(&mut cursor, &scope, &1, &public).unwrap(),
+        Some(WireWatchEvent::ResyncRequired {
+            reason: ResyncReason::RetainedGap {
+                requested_since: 5,
+                ..
+            },
+            ..
+        })
+    ));
+    assert_eq!(cursor, checkpoint);
+}
+
+#[test]
+fn delivery_cursor_does_not_advance_on_encoding_error_or_restart() {
+    let host = WatchHost::<TestSchema>::new(1, ClockDomain::UnixMillis);
+    let scope = WatchScope::All;
+    let public = by_visibility_label(|_: &Visibility<String>| true);
+    let mut cursor = super::WatchDeliveryCursor::new(4, host.position_for(&(), &scope));
+    let initial = cursor;
+    let mut host = host.with_limits(WireLimits {
+        max_changes_per_update: 0,
+        ..WireLimits::default()
+    });
+    host.receive(
+        PresenceUpdate::new(
+            PresenceAddress::new("a".into(), "r".into(), None),
+            1,
+            Visibility::Public,
+            Timestamp::new(1),
+            Expiry::Never,
+        )
+        .set_activity(Activity::Acting),
+    );
+    assert!(matches!(
+        host.poll_changed(&mut cursor, &scope, &(), &public),
+        Err(WireError::LimitExceeded { .. })
+    ));
+    assert_eq!(cursor, initial);
+    let restarted = WatchHost::<TestSchema>::new(2, ClockDomain::UnixMillis);
+    assert!(matches!(
+        restarted
+            .poll_changed(&mut cursor, &scope, &(), &public)
+            .unwrap(),
+        Some(WireWatchEvent::ResyncRequired {
+            generation: 4,
+            reason: ResyncReason::EpochMismatch { .. },
+            ..
+        })
+    ));
+    assert_eq!(cursor, initial);
+}

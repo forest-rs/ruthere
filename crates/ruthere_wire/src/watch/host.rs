@@ -21,6 +21,51 @@ use crate::v1::{
 };
 use crate::{ClockDomain, WireError, WireLimitKind, WireLimits};
 
+/// Progress of one server-side subscription that sends only visible changes.
+///
+/// Create a cursor from the generation and position of the initial baseline,
+/// then call [`WatchHost::poll_changed`] before compacting history. Empty
+/// polls advance the scan position without changing the position known to
+/// the receiver. The next visible delta bridges only those checked ranges.
+///
+/// This is local delivery state. On reconnect use the receiver's actual
+/// [`WatchPosition`] in [`WireWatchRequest::Resume`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct WatchDeliveryCursor {
+    generation: u64,
+    emitted: WatchPosition,
+    scanned_sequence: u64,
+}
+
+impl WatchDeliveryCursor {
+    /// Starts at the baseline or last delta queued for this generation.
+    #[must_use]
+    pub const fn new(generation: u64, position: WatchPosition) -> Self {
+        Self {
+            generation,
+            emitted: position,
+            scanned_sequence: position.sequence,
+        }
+    }
+
+    /// The position through which the host has checked visibility. History
+    /// through this point may be compacted for this subscription.
+    #[must_use]
+    pub const fn scanned_position(&self) -> WatchPosition {
+        WatchPosition {
+            sequence: self.scanned_sequence,
+            ..self.emitted
+        }
+    }
+
+    /// The end of the last batch returned for delivery, initially the baseline.
+    /// This does not imply a transport acknowledgment.
+    #[must_use]
+    pub const fn emitted_position(&self) -> WatchPosition {
+        self.emitted
+    }
+}
+
 /// Server-side watch coordinator wrapping a [`PresenceServer`] with an explicit
 /// restart epoch, [`ClockDomain`], view-token derivation, and [`WireLimits`].
 ///
@@ -475,6 +520,50 @@ where
                 Ok(WireWatchEvent::Delta(batch))
             }
         }
+    }
+
+    /// Polls a push subscription, suppressing empty filtered deltas.
+    ///
+    /// Pass the same scope and observer view as for [`Self::poll`]. Each call
+    /// checks the epoch, view and retained history even when no event is sent.
+    /// `Ok(None)` means the scan reached the tail without a visible change.
+    /// For a bounded batch, keep polling until the cursor reaches the tail
+    /// before discarding the remaining history.
+    ///
+    /// Returning a delta advances `cursor` for the next delivery. Queue it in
+    /// order or discard the cursor if delivery fails. A resync event or error
+    /// leaves the cursor unchanged. After resync start a fresh cursor with
+    /// the replacement baseline. Use [`Self::poll`] for request/response
+    /// protocols that require a reply even when nothing changed.
+    pub fn poll_changed<V, P>(
+        &self,
+        cursor: &mut WatchDeliveryCursor,
+        scope: &SchemaWatchScope<Sc>,
+        observer_view: &V,
+        visibility: &P,
+    ) -> Result<Option<WireWatchEvent<Sc>>, WireError>
+    where
+        V: Hash + ?Sized,
+        P: VisibilityPolicy<Sc>,
+    {
+        let mut event = self.poll(
+            cursor.generation,
+            scope,
+            observer_view,
+            visibility,
+            cursor.scanned_position(),
+        )?;
+        if let WireWatchEvent::Delta(batch) = &mut event {
+            cursor.scanned_sequence = batch.to.sequence;
+            if batch.changes.is_empty() {
+                return Ok(None);
+            }
+            // Only successful empty polls separate emitted from scanned.
+            // Extending the lower bound preserves the validated change order.
+            batch.from = cursor.emitted;
+            cursor.emitted = batch.to;
+        }
+        Ok(Some(event))
     }
 
     /// Handles a client [`WireWatchRequest`] under the server-derived
