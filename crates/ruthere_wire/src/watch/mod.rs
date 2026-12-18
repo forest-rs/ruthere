@@ -35,7 +35,7 @@
 //!
 //! - **Server-authoritative expiry & liveness lag:** [`RemoteReplica`] never
 //!   runs local TTL eviction against snapshot `expiry` fields. Because
-//!   `ruthere::InMemoryStore` coalesces liveness-only heartbeats
+//!   `ruthere::InMemoryStore` coalesces heartbeats by default
 //!   (`PublishOutcome::Refreshed`) without advancing the retained sequence,
 //!   entries stay alive on remote replicas until the server emits `Expired`,
 //!   `Retracted`, `Hidden`, or a replacement `Baseline`. For the same reason,

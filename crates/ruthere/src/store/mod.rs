@@ -45,6 +45,22 @@ pub use visibility::{
     LabelVisibilityPolicy, VisibilityContext, VisibilityPolicy, by_visibility_label,
 };
 
+/// Whether a liveness-only publication should be visible to watchers.
+///
+/// This controls future publishes. Both modes refresh the live deadline and
+/// observation time without changing semantic tie-breaking in projections.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum RefreshPolicy {
+    /// Update the live entry in place and leave the change log untouched.
+    #[default]
+    Coalesce,
+    /// Append a regular published update containing only liveness metadata.
+    /// Use this when replicas display ages or lease deadlines. Each accepted
+    /// heartbeat costs one sequence number and one retained record, even when
+    /// the clock has not advanced.
+    Record,
+}
+
 /// Outcome returned by [`InMemoryStore::publish`] (and
 /// [`crate::PresenceServer::receive`]) for one [`PresenceUpdate`].
 ///
@@ -54,8 +70,8 @@ pub use visibility::{
 /// out-of-order updates from rewinding newer state.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PublishOutcome {
-    /// The update created an entry or changed its visibility or non-liveness
-    /// facets, and was appended to the retained change log at this sequence.
+    /// The update was appended to the retained change log at this sequence.
+    /// This includes liveness-only updates under [`RefreshPolicy::Record`].
     Recorded(u64),
     /// The update refreshed an existing entry's liveness metadata
     /// (`observed_at`, `expiry`, and/or `LastSeen`) without changing visibility
@@ -310,12 +326,7 @@ where
         self.apply_changes(changes);
     }
 
-    fn apply_refresh(
-        &mut self,
-        observed_at: Timestamp,
-        expiry: Expiry,
-        changes: Vec<FacetChange<E>>,
-    ) {
+    fn refresh_last_seen(changes: Vec<FacetChange<E>>) -> Option<Timestamp> {
         // Resolve the final LastSeen Set before mutating stored fields so a
         // panicking ExtensionFacet::kind() leaves the entry untouched.
         let last_seen_kind = PresenceFacetKind::Builtin(BuiltinFacetKind::LastSeen);
@@ -330,11 +341,7 @@ where
             }
         }
 
-        self.observed_at = observed_at;
-        self.expiry = expiry;
-        if let Some(ts) = final_last_seen {
-            self.last_seen = Some(ts);
-        }
+        final_last_seen
     }
 
     fn apply_changes(&mut self, changes: Vec<FacetChange<E>>) {
@@ -737,6 +744,7 @@ pub struct InMemoryStore<Sc>
 where
     Sc: PresenceSchema,
 {
+    refresh_policy: RefreshPolicy,
     next_sequence: u64,
     next_entry_id: u64,
     retained_floor_sequence: u64,
@@ -758,6 +766,7 @@ where
 {
     fn clone(&self) -> Self {
         Self {
+            refresh_policy: self.refresh_policy,
             next_sequence: self.next_sequence,
             next_entry_id: self.next_entry_id,
             retained_floor_sequence: self.retained_floor_sequence,
@@ -783,6 +792,7 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InMemoryStore")
+            .field("refresh_policy", &self.refresh_policy)
             .field("next_sequence", &self.next_sequence)
             .field("next_entry_id", &self.next_entry_id)
             .field("retained_floor_sequence", &self.retained_floor_sequence)
@@ -806,6 +816,7 @@ where
 {
     fn default() -> Self {
         Self {
+            refresh_policy: RefreshPolicy::default(),
             next_sequence: 0,
             next_entry_id: 0,
             retained_floor_sequence: 0,
@@ -831,6 +842,14 @@ where
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures how future liveness-only updates reach watchers.
+    /// Defaults to [`RefreshPolicy::Coalesce`]. Existing history is unchanged.
+    #[must_use]
+    pub fn with_refresh_policy(mut self, policy: RefreshPolicy) -> Self {
+        self.refresh_policy = policy;
+        self
     }
 
     /// Returns the number of stored presence entries.
@@ -1198,8 +1217,9 @@ where
     /// - If the effective final operation for every facet kind leaves
     ///   `visibility` and all non-`LastSeen` facets unchanged (and clears no
     ///   existing facet), the entry's liveness metadata is refreshed in place
-    ///   and [`PublishOutcome::Refreshed`] is returned without advancing the
-    ///   store sequence or appending to the retained change log.
+    ///   and by default [`PublishOutcome::Refreshed`] leaves the log unchanged.
+    ///   With [`RefreshPolicy::Record`], [`PublishOutcome::Recorded`] supplies a
+    ///   sequence for the refresh without changing semantic recency.
     /// - Otherwise, the entry is updated, the store sequence advances, the
     ///   canonicalized update is appended to the retained change log, and
     ///   [`PublishOutcome::Recorded`] is returned.
@@ -1279,12 +1299,50 @@ where
                     self.counters.recorded_publishes.saturating_add(1);
                 PublishOutcome::Recorded(sequence)
             } else {
-                self.entries
+                let last_seen = SnapshotState::<Sc::Visibility, Sc::Extension>::refresh_last_seen(
+                    update.changes,
+                );
+                let stored = self
+                    .entries
                     .get_mut(&entry_id)
-                    .expect("indexed entry id should exist in entries")
-                    .state
-                    .apply_refresh(update.observed_at, update.expiry, update.changes);
+                    .expect("indexed entry id should exist");
+                // Equal incoming keys, visibility labels and extension values can
+                // carry different representations. Keep the canonical originals
+                // and transmit only the liveness fields actually applied.
+                let refresh = (self.refresh_policy == RefreshPolicy::Record).then(|| {
+                    let update = PresenceUpdate::<Sc>::new(
+                        stored.key.address.clone(),
+                        stored.key.origin.clone(),
+                        stored.state.visibility.clone(),
+                        update.observed_at,
+                        new_expiry,
+                    );
+                    if let Some(ts) = last_seen {
+                        update.set_last_seen(ts)
+                    } else {
+                        update
+                    }
+                });
+                stored.state.observed_at = update.observed_at;
+                stored.state.expiry = new_expiry;
+                if let Some(ts) = last_seen {
+                    stored.state.last_seen = Some(ts);
+                }
                 self.update_expiry_index(entry_id, old_expiry, new_expiry);
+                if let Some(refresh) = refresh {
+                    let sequence = self.next_sequence.saturating_add(1);
+                    self.next_sequence = sequence;
+                    self.changes.push_back(RetainedChange {
+                        change: StoreChange {
+                            sequence,
+                            kind: StoreChangeKind::Published(refresh),
+                        },
+                        visibility_transition: None,
+                    });
+                    self.counters.recorded_publishes =
+                        self.counters.recorded_publishes.saturating_add(1);
+                    return PublishOutcome::Recorded(sequence);
+                }
                 self.counters.refreshed_publishes =
                     self.counters.refreshed_publishes.saturating_add(1);
                 PublishOutcome::Refreshed
@@ -4573,6 +4631,52 @@ mod tests {
         assert_eq!(summary.activity, Some(Activity::Observing));
         assert_eq!(summary.availability, Some(Availability::Busy));
         assert_eq!(summary.observed_at, Timestamp::new(140));
+    }
+
+    #[test]
+    fn sequenced_heartbeat_preserves_semantic_ranking_and_canonical_fields() {
+        let mut store =
+            InMemoryStore::<UnitSchema>::new().with_refresh_policy(super::RefreshPolicy::Record);
+        let report = |origin, time| {
+            PresenceUpdate::new(
+                PresenceAddress::new(1, 42, Some(origin)),
+                origin,
+                Visibility::Public,
+                Timestamp::new(time),
+                Expiry::At(Timestamp::new(time + 20)),
+            )
+            .set_activity(Activity::Acting)
+        };
+        store.publish(report(100, 1));
+        store.publish(report(101, 2));
+        let mut store = store.clone();
+        assert_eq!(
+            store.publish(
+                report(100, 3)
+                    .set_last_seen(Timestamp::new(2))
+                    .set_last_seen(Timestamp::new(3))
+            ),
+            PublishOutcome::Recorded(3)
+        );
+        assert_eq!(store.publish(report(100, 2)), PublishOutcome::IgnoredStale);
+        assert_eq!(
+            store
+                .subject_summary_in_context(&1, &42)
+                .unwrap()
+                .dominant_origin,
+            101
+        );
+        let changes = store.changes_since(2).unwrap();
+        let StoreChangeKind::Published(update) = &changes[0].kind else {
+            panic!("expected published refresh")
+        };
+        assert_eq!(update.changes.len(), 1);
+        assert_eq!(store.next_expiry(), Some(Timestamp::new(22)));
+        assert_eq!(store.stats().recorded_publishes, 3);
+        assert_eq!(store.stats().refreshed_publishes, 0);
+        assert_eq!(store.stats().ignored_stale_publishes, 1);
+        assert_eq!(store.expire(Timestamp::new(22)), 1);
+        assert_eq!(store.len(), 1);
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub struct StoreStats {
     pub retained_floor_sequence: u64,
     /// Most recently assigned store sequence.
     pub last_sequence: u64,
-    /// Total updates recorded as semantic transitions in the retained log.
+    /// Total logged publishes, including any explicitly sequenced refreshes.
     pub recorded_publishes: u64,
     /// Total updates applied as liveness-only refreshes without logging.
     pub refreshed_publishes: u64,

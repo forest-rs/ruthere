@@ -109,8 +109,8 @@ pub enum StoreChangeKind<Sc>
 where
     Sc: PresenceSchema,
 {
-    /// A published presence update that created an entry or changed its
-    /// semantic state.
+    /// A published presence update, including liveness metadata when
+    /// [`crate::RefreshPolicy::Record`] is enabled.
     Published(PresenceUpdate<Sc>),
     /// An entry removed automatically because its expiry deadline elapsed.
     Expired(StoreExpired<Sc>),

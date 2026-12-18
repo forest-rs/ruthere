@@ -14,6 +14,9 @@ The latest release notes for `ruthere_wire` are for [0.1.0](#010-2026-12-15).
 
 ### Added
 
+- Use `WatchHost::with_refresh_policy` to replicate heartbeat timing as
+  ordinary v1 published updates. The server remains responsible for expiry.
+
 - Add `RemoteReplica::apply_event_with_changes` and
   `AsyncWatcher::step_with_changes` to return the exact canonical `StoreChange`
   records applied from each delta batch without adding cloning overhead to
