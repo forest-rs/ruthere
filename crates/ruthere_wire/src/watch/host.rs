@@ -7,8 +7,8 @@ use core::hash::{BuildHasher, Hash, Hasher};
 
 use hashbrown::{DefaultHashBuilder, HashSet};
 use ruthere::{
-    PresenceEntryKey, PresenceServer, PublishOutcome, SchemaEntryKey, SchemaWatchScope, StoreStats,
-    VisibilityPolicy, WatchScope,
+    PresenceEntryKey, PresenceServer, PublishOutcome, RefreshPolicy, SchemaEntryKey,
+    SchemaWatchScope, StoreStats, VisibilityPolicy, WatchScope,
 };
 use ruthere_core::{
     BuiltinFacetKind, ExtensionFacet, FacetChange, PresenceFacetKind, PresenceSchema,
@@ -144,11 +144,11 @@ where
     }
 
     /// Configures whether future heartbeats advance the replicated sequence.
-    /// [`ruthere::RefreshPolicy::Record`] sends ordinary v1 publications so
+    /// [`RefreshPolicy::Record`] sends ordinary v1 publications so
     /// replicas can display accurate ages. Expiry remains server-authoritative.
     /// The default coalesces refreshes without adding traffic.
     #[must_use]
-    pub fn with_refresh_policy(mut self, policy: ruthere::RefreshPolicy) -> Self {
+    pub fn with_refresh_policy(mut self, policy: RefreshPolicy) -> Self {
         self.server = self.server.with_refresh_policy(policy);
         self
     }
@@ -156,7 +156,7 @@ where
     /// Returns the active policy for liveness-only updates.
     /// See [`Self::with_refresh_policy`] to change it.
     #[must_use]
-    pub const fn refresh_policy(&self) -> ruthere::RefreshPolicy {
+    pub const fn refresh_policy(&self) -> RefreshPolicy {
         self.server.refresh_policy()
     }
 

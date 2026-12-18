@@ -3,8 +3,8 @@
 
 //! Version 1 (`v1`) portable wire representations for `ruthere`.
 //!
-//! All types in this module correspond to [`crate::PROTOCOL_VERSION_V1`] and
-//! should be wrapped in [`crate::WireEnvelope::v1`] at top-level message
+//! All types in this module correspond to [`PROTOCOL_VERSION_V1`](crate::PROTOCOL_VERSION_V1) and
+//! should be wrapped in [`WireEnvelope::v1`](crate::WireEnvelope::v1) at top-level message
 //! boundaries. Application schemas plug into these types through
 //! [`ruthere_core::PresenceSchema`] without requiring schema marker types to
 //! implement any Serde or standard library traits.

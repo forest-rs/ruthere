@@ -88,7 +88,7 @@ impl Default for ClientTransportOptions {
 }
 
 /// Authenticated WebTransport client connected to a
-/// [`crate::server::NetworkedPresenceServer`].
+/// [`NetworkedPresenceServer`](crate::server::NetworkedPresenceServer).
 pub struct PresenceClient {
     connection: Connection,
     principal: PrincipalId,

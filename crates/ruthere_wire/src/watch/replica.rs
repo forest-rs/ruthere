@@ -390,7 +390,7 @@ fn facet_change_kind<E: ExtensionFacet>(change: &FacetChange<E>) -> PresenceFace
 ///   coalesces liveness-only refreshes without advancing the sequence.
 ///   Replicated `observed_at`, `expiry` and `LastSeen` can then lag until
 ///   a recorded update or a fresh baseline carries those fields. With
-///   [`ruthere::RefreshPolicy::Record`], the replica receives each accepted
+///   [`RefreshPolicy::Record`](ruthere::RefreshPolicy::Record), the replica receives each accepted
 ///   refresh as an ordinary publication.
 ///   Semantic state (`visibility`, `Availability`, `Activity`, all extension
 ///   facets, and entry membership) always remains exact.

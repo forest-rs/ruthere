@@ -13,7 +13,8 @@ use crate::{InMemoryStore, RetainedChanges, RetainedStatus, SchemaWatchScope, Vi
 /// # Where to Get One and How to Recover from Gaps
 ///
 /// - Start at sequence `0` with [`Self::new`] (or at the current tail with
-///   [`Self::from_sequence`] / [`crate::PresenceServer::watcher_cursor_from_current`]
+///   [`Self::from_sequence`] or
+///   [`PresenceServer::watcher_cursor_from_current`](crate::PresenceServer::watcher_cursor_from_current)
 ///   after capturing an initial baseline via
 ///   [`InMemoryStore::snapshots_in_scope_visible`]).
 /// - Poll incrementally with [`Self::poll`], [`Self::poll_visible`],

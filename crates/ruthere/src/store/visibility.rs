@@ -92,8 +92,8 @@ where
 /// observable by a particular viewer.
 ///
 /// Pass a `VisibilityPolicy` to any `*_visible*` read or polling method on
-/// [`crate::InMemoryStore`], [`crate::WatcherCursor`],
-/// [`crate::PresenceServer`], or `ruthere_wire::watch::WatchHost`.
+/// [`InMemoryStore`](crate::InMemoryStore), [`WatcherCursor`](crate::WatcherCursor),
+/// [`PresenceServer`](crate::PresenceServer), or `ruthere_wire::watch::WatchHost`.
 ///
 /// You can supply a policy in three ways:
 ///

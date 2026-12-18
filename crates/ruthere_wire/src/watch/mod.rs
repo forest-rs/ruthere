@@ -4,7 +4,7 @@
 //! Runtime-agnostic watch, replication, and resynchronization ergonomics for
 //! `ruthere`.
 //!
-//! `watch` builds directly on [`ruthere`] and [`crate::v1`] to turn local
+//! `watch` builds directly on [`ruthere`] and [`v1`](crate::v1) to turn local
 //! watcher cursors into restart-safe, visibility-preserving remote watch
 //! streams without depending on any specific async runtime or network
 //! transport.
@@ -12,15 +12,15 @@
 //! # Components
 //!
 //! - [`WatchHost`]: server-side wrapper around [`ruthere::PresenceServer`]
-//!   that attaches an explicit server `epoch`, [`crate::ClockDomain`],
-//!   view-token derivation, and [`crate::WireLimits`] to serve atomic
-//!   [`crate::v1::WireBaseline`] captures, bounded
-//!   [`crate::v1::WireDeltaBatch`] polls, and
-//!   [`crate::v1::WireWatchEvent::ResyncRequired`] responses.
+//!   that attaches an explicit server `epoch`, [`ClockDomain`](crate::ClockDomain),
+//!   view-token derivation, and [`WireLimits`](crate::WireLimits) to serve atomic
+//!   [`WireBaseline`](crate::v1::WireBaseline) captures, bounded
+//!   [`WireDeltaBatch`](crate::v1::WireDeltaBatch) polls, and
+//!   [`WireWatchEvent::ResyncRequired`](crate::v1::WireWatchEvent::ResyncRequired) responses.
 //! - [`WatchDeliveryCursor`] lets [`WatchHost::poll_changed`] skip empty
 //!   deliveries while safely compacting filtered history.
 //! - [`BoundedWatchQueue`]: per-subscriber bounded push buffer that collapses
-//!   overflow into [`crate::v1::ResyncReason::SlowConsumer`] and drops
+//!   overflow into [`ResyncReason::SlowConsumer`](crate::v1::ResyncReason::SlowConsumer) and drops
 //!   unanchored deltas until a replacement baseline on a newer generation is
 //!   enqueued.
 //! - [`RemoteReplica`]: client-side materialized mirror with deterministic read
@@ -50,7 +50,7 @@
 //!   derived operational views locally. Projections that rely on
 //!   [`ruthere::DefaultSubjectProjectionPolicy`]'s private sequence tie-breaker
 //!   remain authoritative on the server (and can be sent via
-//!   [`crate::v1::WireSubjectSummary`] or application roster DTOs).
+//!   [`WireSubjectSummary`](crate::v1::WireSubjectSummary) or application roster DTOs).
 //!
 //! # Example: Slow-Consumer Queue Recovery
 //!

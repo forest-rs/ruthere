@@ -10,9 +10,9 @@ use crate::{PresenceEntryKey, SchemaEntryKey};
 
 /// A retained store change with a store-assigned monotonic sequence.
 ///
-/// Returned by [`crate::InMemoryStore::changes_since*`](crate::InMemoryStore::changes_since),
-/// [`crate::WatcherCursor::poll*`](crate::WatcherCursor::poll), and
-/// [`crate::PresenceServer::poll*`](crate::PresenceServer::poll).
+/// Returned by [`InMemoryStore::changes_since*`](crate::InMemoryStore::changes_since),
+/// [`WatcherCursor::poll*`](crate::WatcherCursor::poll), and
+/// [`PresenceServer::poll*`](crate::PresenceServer::poll).
 pub struct StoreChange<Sc>
 where
     Sc: PresenceSchema,
@@ -110,7 +110,7 @@ where
     Sc: PresenceSchema,
 {
     /// A published presence update, including liveness metadata when
-    /// [`crate::RefreshPolicy::Record`] is enabled.
+    /// [`RefreshPolicy::Record`](crate::RefreshPolicy::Record) is enabled.
     Published(PresenceUpdate<Sc>),
     /// An entry removed automatically because its expiry deadline elapsed.
     Expired(StoreExpired<Sc>),

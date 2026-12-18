@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! Incremental, dominance-invariant bounded admission accounting for
-//! [`crate::server::PresenceHub`].
+//! [`PresenceHub`](crate::server::PresenceHub).
 //!
 //! Rather than replaying and serializing the entire store on every publish,
 //! [`AdmissionTracker`] maintains exact structural counts and provably sound,

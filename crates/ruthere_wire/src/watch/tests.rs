@@ -12,7 +12,7 @@ use core::marker::PhantomData;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
-use ruthere::{PresenceEntryKey, PublishOutcome, WatchScope, by_visibility_label};
+use ruthere::{PresenceEntryKey, PublishOutcome, RefreshPolicy, WatchScope, by_visibility_label};
 use ruthere_core::{
     Activity, Availability, Expiry, ExtensionFacet, Never, PresenceAddress, PresenceSchema,
     PresenceUpdate, Schema, Timestamp, Visibility,
@@ -20,7 +20,7 @@ use ruthere_core::{
 
 use super::{
     ApplyOutcome, AsyncWatcher, BoundedWatchQueue, QueuePushOutcome, RemoteReplica, ReplicaError,
-    ReplicaState, WatchHost, WatchStepOutcome, WatchTransport,
+    ReplicaState, WatchDeliveryCursor, WatchHost, WatchStepOutcome, WatchTransport,
 };
 use crate::v1::{
     ResyncReason, ViewToken, WatchPosition, WireDeltaBatch, WireWatchEvent, WireWatchRequest,
@@ -2193,9 +2193,9 @@ fn async_watcher_step_with_changes_reports_exact_applied_changes() {
 #[test]
 fn recorded_refresh_updates_replica_clocks_without_replaying_facets() {
     let host = WatchHost::<TestSchema>::new(9, ClockDomain::MonotonicMillis);
-    assert_eq!(host.refresh_policy(), ruthere::RefreshPolicy::Coalesce);
-    let mut host = host.with_refresh_policy(ruthere::RefreshPolicy::Record);
-    assert_eq!(host.refresh_policy(), ruthere::RefreshPolicy::Record);
+    assert_eq!(host.refresh_policy(), RefreshPolicy::Coalesce);
+    let mut host = host.with_refresh_policy(RefreshPolicy::Record);
+    assert_eq!(host.refresh_policy(), RefreshPolicy::Record);
     assert_eq!(
         host.server().refresh_policy(),
         host.server().store().refresh_policy()
@@ -2255,7 +2255,7 @@ fn delivery_cursor_bridges_only_scanned_empty_ranges_across_compaction() {
     let event = host.handle_request(&request, &1, &public).unwrap();
     replica.apply_event(event, &host.limits()).unwrap();
     let start = replica.position().unwrap();
-    let mut cursor = super::WatchDeliveryCursor::new(replica.generation(), start);
+    let mut cursor = WatchDeliveryCursor::new(replica.generation(), start);
 
     let update = |room: &str, id: u64, visibility| {
         PresenceUpdate::new(
@@ -2332,7 +2332,7 @@ fn delivery_cursor_does_not_advance_on_encoding_error_or_restart() {
     let host = WatchHost::<TestSchema>::new(1, ClockDomain::UnixMillis);
     let scope = WatchScope::All;
     let public = by_visibility_label(|_: &Visibility<String>| true);
-    let mut cursor = super::WatchDeliveryCursor::new(4, host.position_for(&(), &scope));
+    let mut cursor = WatchDeliveryCursor::new(4, host.position_for(&(), &scope));
     assert_eq!(cursor.generation(), 4);
     assert_eq!(
         host.invalidate_session(cursor.generation(), &scope, &())

@@ -12,16 +12,18 @@ use ruthere_core::{Activity, Availability, PresenceSchema, PresenceSnapshot, Tim
 /// subject-level [`SubjectPresenceSummary`].
 ///
 /// Pass a policy to `*_with_policy` summary methods on
-/// [`crate::InMemoryStore`] (or use [`DefaultSubjectProjectionPolicy`] via the
+/// [`InMemoryStore`](crate::InMemoryStore) (or use [`DefaultSubjectProjectionPolicy`] via the
 /// default summary methods). Policies receive full [`PresenceSnapshot`] values
 /// so callers can weigh built-in facets, application-defined
 /// [`ruthere_core::ExtensionFacet`] values, asserting origins, resource
 /// identities, and recency together.
 ///
-/// When a comparator returns [`Ordering::Equal`], [`crate::InMemoryStore`]
+/// When a comparator returns [`Ordering::Equal`], [`InMemoryStore`](crate::InMemoryStore)
 /// breaks ties deterministically by each entry's last recorded semantic
-/// sequence (which does not advance on coalesced [`crate::PublishOutcome::Refreshed`]
-/// heartbeats). Because store-local sequencing is intentionally kept out of
+/// sequence. Neither coalesced [`PublishOutcome::Refreshed`](crate::PublishOutcome::Refreshed)
+/// heartbeats nor refreshes recorded with
+/// [`RefreshPolicy::Record`](crate::RefreshPolicy::Record) advance that sequence.
+/// Because store-local sequencing is intentionally kept out of
 /// `ruthere_core::PresenceSnapshot`, the store is authoritative for projections
 /// whose policies rely on that tie-breaker. Callers that need independent
 /// client-side reconstruction from plain snapshots alone should supply a custom
@@ -110,7 +112,7 @@ where
 /// Because `DefaultSubjectProjectionPolicy` does not depend on liveness-only
 /// fields (`observed_at` or `last_seen`), the projected headline
 /// (`dominant_resource`, `dominant_origin`, `availability`, `activity`) stays
-/// invariant across coalesced [`crate::PublishOutcome::Refreshed`] heartbeats,
+/// stable across heartbeats under either [`RefreshPolicy`](crate::RefreshPolicy),
 /// including when entries tie on [`Activity::Custom`] or identical built-in
 /// ranks. Incremental watchers that rebuild summaries only on recorded store
 /// changes will therefore never miss a default headline change.
@@ -118,7 +120,7 @@ where
 /// Because ties are broken by private store-local recorded sequences that are
 /// not carried on [`PresenceSnapshot`], consumers that need matching default
 /// projections must query projected summaries from the authoritative
-/// [`crate::InMemoryStore`] rather than independently projecting plain
+/// [`InMemoryStore`](crate::InMemoryStore) rather than independently projecting plain
 /// snapshots.
 ///
 /// Custom policies can compose with [`Self::activity_rank`] and
@@ -195,10 +197,11 @@ where
 
 /// A derived subject-level presence summary for one `(subject, context)` pair.
 ///
-/// Obtained from [`crate::InMemoryStore::subject_summary_in_context`],
-/// [`crate::InMemoryStore::subject_summaries_in_context`],
-/// [`crate::InMemoryStore::subject_summaries_for_subject`], and their
-/// `*_visible` / `*_with_policy` counterparts.
+/// Use [`InMemoryStore`](crate::InMemoryStore) methods
+/// [`subject_summary_in_context`](crate::InMemoryStore::subject_summary_in_context),
+/// [`subject_summaries_in_context`](crate::InMemoryStore::subject_summaries_in_context),
+/// [`subject_summaries_for_subject`](crate::InMemoryStore::subject_summaries_for_subject)
+/// or their `*_visible` and `*_with_policy` counterparts.
 ///
 /// This keeps the calm headline fields most callers want while preserving all
 /// contributing [`PresenceSnapshot`]s in [`Self::resources`] for UI drill-down.
