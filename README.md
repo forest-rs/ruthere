@@ -11,6 +11,21 @@ send small typed updates, and `ruthere` maintains canonical per-resource,
 per-origin truth alongside derived subject summaries, visibility-filtered
 reads, and restart-safe watcher replication.
 
+## Where it fits
+
+A service can use `ruthere` for the live state behind a fleet dashboard
+while keeping its own scheduler, credentials and database. In a Rust
+process, start with the store. For another language, one option is to
+expose just the application view as JSON. For example,
+[Birdsong](https://github.com/forest-rs/birdsong) uses the store for coding
+agents and exposes `birdsong subscribe --json` to other processes. A Go
+consumer can read that stream without implementing the Rust wire types.
+
+The [fleet example](examples/supervised_worker_fleet) separates worker
+liveness from task progress. The [network example](examples/networked_presence)
+shows where to enforce permissions and how clients recover after disconnects.
+Both are runnable examples. You choose the integration for your service.
+
 Non-goals (for the published crates):
 
 - transport, auth, or push delivery
