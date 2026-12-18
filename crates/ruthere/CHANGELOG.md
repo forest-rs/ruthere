@@ -16,8 +16,7 @@ The latest release notes for `ruthere` are for [0.1.0](#010-2026-12-15).
 
 - Opt into `RefreshPolicy::Record` on the store or server to publish lease
   refreshes to watchers without changing semantic ranking. The default
-  remains `Coalesce`.
-
+  remains `Coalesce`. Read the active policy with `refresh_policy()`.
 - Add `EntryView` and zero-allocation borrowed iterators (`entry`,
   `entry_visible`, `entries_in_scope`, `entries_in_scope_visible`,
   `entries_for_origin`, `entries_for_origin_visible` and `entries_for_address`)

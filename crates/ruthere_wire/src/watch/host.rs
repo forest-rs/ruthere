@@ -48,6 +48,12 @@ impl WatchDeliveryCursor {
         }
     }
 
+    /// Returns the subscription generation for [`WatchHost::invalidate_session`].
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// The position through which the host has checked visibility. History
     /// through this point may be compacted for this subscription.
     #[must_use]
@@ -145,6 +151,13 @@ where
     pub fn with_refresh_policy(mut self, policy: ruthere::RefreshPolicy) -> Self {
         self.server = self.server.with_refresh_policy(policy);
         self
+    }
+
+    /// Returns the active policy for liveness-only updates.
+    /// See [`Self::with_refresh_policy`] to change it.
+    #[must_use]
+    pub const fn refresh_policy(&self) -> ruthere::RefreshPolicy {
+        self.server.refresh_policy()
     }
 
     /// Configures the [`WireLimits`] enforced when producing baselines and
