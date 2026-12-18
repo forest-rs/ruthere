@@ -17,9 +17,11 @@ The latest release notes for `ruthere_wire` are for [0.1.0](#010-2026-12-15).
 - Push subscribers can opt into `WatchHost::poll_changed` with a
   `WatchDeliveryCursor` initialized from the baseline generation and position.
   This skips empty batches across compaction. Existing `poll` callers and v1
-  clients need no changes.
+  clients need no changes. Use `WatchDeliveryCursor::generation()` for
+  session invalidation.
 - Use `WatchHost::with_refresh_policy` to replicate heartbeat timing as
-  ordinary v1 published updates. The server remains responsible for expiry.
+  ordinary v1 published updates and inspect the policy with `refresh_policy()`.
+  The server remains responsible for expiry.
 - Add `RemoteReplica::apply_event_with_changes` and
   `AsyncWatcher::step_with_changes` to return the exact canonical `StoreChange`
   records applied from each delta batch without adding cloning overhead to

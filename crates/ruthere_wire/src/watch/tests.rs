@@ -2192,8 +2192,14 @@ fn async_watcher_step_with_changes_reports_exact_applied_changes() {
 
 #[test]
 fn recorded_refresh_updates_replica_clocks_without_replaying_facets() {
-    let mut host = WatchHost::<TestSchema>::new(9, ClockDomain::MonotonicMillis)
-        .with_refresh_policy(ruthere::RefreshPolicy::Record);
+    let host = WatchHost::<TestSchema>::new(9, ClockDomain::MonotonicMillis);
+    assert_eq!(host.refresh_policy(), ruthere::RefreshPolicy::Coalesce);
+    let mut host = host.with_refresh_policy(ruthere::RefreshPolicy::Record);
+    assert_eq!(host.refresh_policy(), ruthere::RefreshPolicy::Record);
+    assert_eq!(
+        host.server().refresh_policy(),
+        host.server().store().refresh_policy()
+    );
     let report = |t| {
         PresenceUpdate::new(
             PresenceAddress::new("a".into(), "b".into(), None),
@@ -2327,6 +2333,12 @@ fn delivery_cursor_does_not_advance_on_encoding_error_or_restart() {
     let scope = WatchScope::All;
     let public = by_visibility_label(|_: &Visibility<String>| true);
     let mut cursor = super::WatchDeliveryCursor::new(4, host.position_for(&(), &scope));
+    assert_eq!(cursor.generation(), 4);
+    assert_eq!(
+        host.invalidate_session(cursor.generation(), &scope, &())
+            .generation(),
+        4
+    );
     let initial = cursor;
     let mut host = host.with_limits(WireLimits {
         max_changes_per_update: 0,

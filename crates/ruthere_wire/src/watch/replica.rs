@@ -386,12 +386,12 @@ fn facet_change_kind<E: ExtensionFacet>(change: &FacetChange<E>) -> PresenceFace
 /// - Detects server epoch changes, view-token changes, and missing intervening
 ///   batches ([`ResyncReason::SequenceDiscontinuity`]), clearing stale local
 ///   state and transitioning to [`ReplicaState::NeedsResync`].
-/// - **Liveness fields & heartbeat coalescing:** Because `InMemoryStore`
-///   coalesces liveness-only refreshes (`PublishOutcome::Refreshed`) without
-///   advancing the retained sequence, liveness-only fields (`observed_at`,
-///   `expiry`, and `LastSeen`) on an incremental replica may lag behind the
-///   server (or behind a freshly baselined replica) until a subsequent
-///   recorded update carrying those fields or a fresh baseline arrives.
+/// - **Liveness fields and heartbeats.** By default, [`ruthere::InMemoryStore`]
+///   coalesces liveness-only refreshes without advancing the sequence.
+///   Replicated `observed_at`, `expiry` and `LastSeen` can then lag until
+///   a recorded update or a fresh baseline carries those fields. With
+///   [`ruthere::RefreshPolicy::Record`], the replica receives each accepted
+///   refresh as an ordinary publication.
 ///   Semantic state (`visibility`, `Availability`, `Activity`, all extension
 ///   facets, and entry membership) always remains exact.
 /// - **Never locally expires entries** via `snapshot.expiry`: expiry remains

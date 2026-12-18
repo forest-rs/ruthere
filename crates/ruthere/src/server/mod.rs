@@ -94,6 +94,13 @@ where
         self
     }
 
+    /// Returns the active policy for liveness-only updates.
+    /// See [`Self::with_refresh_policy`] to change it.
+    #[must_use]
+    pub const fn refresh_policy(&self) -> crate::RefreshPolicy {
+        self.store.refresh_policy()
+    }
+
     /// Returns the number of stored entries.
     #[must_use]
     pub fn len(&self) -> usize {
