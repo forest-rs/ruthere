@@ -75,9 +75,9 @@ clippy.wildcard_dependencies = "warn"
 clippy.allow_attributes = "warn"
 
 [workspace.dependencies]
-ruthere = { path = "crates/ruthere", version = "0.1.0" }
-ruthere_core = { path = "crates/ruthere_core", version = "0.1.0" }
-ruthere_wire = { path = "crates/ruthere_wire", version = "0.1.0" }
+ruthere = { path = "crates/ruthere", version = "0.1.1" }
+ruthere_core = { path = "crates/ruthere_core", version = "0.1.1" }
+ruthere_wire = { path = "crates/ruthere_wire", version = "0.1.1" }
 
 hashbrown = { default-features = false, features = ["default-hasher"], version = "0.17.1" }
 serde = { default-features = false, features = ["alloc", "derive"], version = "1.0.219" }
